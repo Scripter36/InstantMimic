@@ -46,3 +46,4 @@ class SNUImitationEnvCfg(DirectRLEnvCfg):
     character_render_mode: str = "mesh"
     spawn_offset: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     ghost_offset: list[float] = field(default_factory=lambda: [0.0, 1.5, 0.0])
+    schema_version: int = 2

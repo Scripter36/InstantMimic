@@ -5,3 +5,101 @@ defaults:
 env:
   action:
     type: musubi
+    space: 284
+    scale: auto
+    adaptive_scale:
+      enabled: true
+      percentile: 95.0
+      margin: 1.0
+      ema_alpha: 0.01
+      sample_count: 4096
+      batch_size: 512
+      warmup_updates: 5
+      update_interval: 1
+      min_scale: 0.001
+      update_ratio:
+      - 0.998
+      - 1.002
+    bounds:
+      env_clip: false
+      actor_clip: false
+      chunk_size: 16
+    activation:
+      function: clamp
+      bias: 0.0
+      clamp_in_env: true
+  muscle:
+    passive_force:
+      env: false
+      actor: true
+  motion:
+    loop:
+      mode: tail_warp
+  use_parallelized_kernel_launch: true
+  use_optimized_kernel: true
+agent:
+  activation_regularization:
+    weight: 0.1
+    target: 0.1
+  activation_bounds:
+    weight: 1.0
+    tolerance_bounds:
+    - 0.05
+    - 0.05
+  class: PPO
+  rollouts: 32
+  discount_factor: 0.95
+  time_limit_bootstrap: true
+  grad_norm_clip: 1.0
+  state_preprocessor: RunningStandardScaler
+  learning_epochs: 5
+  mini_batches: 4
+  value_preprocessor: RunningStandardScaler
+  ratio_clip: 0.2
+  value_clip: 0.2
+  clip_predicted_values: true
+  entropy_loss_scale: 0.0001
+  value_loss_scale: 8.0
+  gae_lambda: 0.95
+  optimizer:
+    type: muon
+    nesterov: true
+    eps: 1.0e-07
+    weight_decay: 3.0e-05
+    adjust_lr_fn: match_rms_adamw
+    momentum: 0.95
+    ns_steps: 5
+    adamw:
+      betas:
+      - 0.9
+      - 0.999
+      eps: 2.0e-05
+      weight_decay: 3.0e-05
+      amsgrad: false
+  learning_rate:
+    initial: 5.0e-05
+    bounds:
+    - 1.0e-06
+    - 0.0004
+    scheduler:
+      type: kl_adaptive
+      threshold: 0.05
+      factor: 1.5
+models:
+  shared: true
+  actor:
+    architecture: mlp
+    layers:
+    - 1024
+    - 512
+    - 512
+    activation: silu
+    normalization: none
+    distribution:
+      std: network
+      initial_log_std: -2.1
+      log_std_bounds:
+      - -5.0
+      - -0.5
+      bound_mode: clamp
+      action_transform: none

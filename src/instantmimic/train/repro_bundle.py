@@ -16,6 +16,7 @@ from hydra.core.hydra_config import HydraConfig
 from omegaconf import OmegaConf, open_dict
 
 from instantmimic.config.artifacts import (
+    MUSCLENN_POLICY_CONTRACT_RECORD,
     RUN_BUNDLE_CONFIG,
     RUN_BUNDLE_MANIFEST,
     run_bundle_root,
@@ -340,7 +341,13 @@ def _copy_file_fast(source: str | Path, target: str | Path) -> None:
     shutil.copy2(source, target)
 
 
-def _save_training_repro_bundle(cfg: Any, log_dir: Path, *, resolved_seed: int) -> None:
+def _save_training_repro_bundle(
+    cfg: Any,
+    log_dir: Path,
+    *,
+    resolved_seed: int,
+    musclenn_policy_contract: dict | None = None,
+) -> None:
     """Save the run's config, seed and MJCF XMLs (sharing mesh assets).
 
     The bundle is the run's single config record: playback and checkpoint
@@ -424,6 +431,8 @@ def _save_training_repro_bundle(cfg: Any, log_dir: Path, *, resolved_seed: int) 
         "shared_meshdirs": sorted(shared_meshdirs),
         "task_overrides": task_overrides,
     }
+    if musclenn_policy_contract is not None:
+        manifest[MUSCLENN_POLICY_CONTRACT_RECORD] = musclenn_policy_contract
     (bundle_root / RUN_BUNDLE_MANIFEST).write_text(
         json.dumps(manifest, indent=2),
         encoding="utf-8",

@@ -6,9 +6,12 @@ from instantmimic.envs.controls.fast_muscle.config_models import ActionSettings
 from instantmimic.envs.snu.tasks.snu_imitation.ctrl_control import SNUCtrlControlCfg
 
 if TYPE_CHECKING:
+    from instantmimic.envs.controls.fast_muscle.config_models import (
+        FastMuscleObservationSettings,
+    )
     from instantmimic.envs.controls.fast_muscle.control import FastMuscleControlCfg
 
-_FAST_MUSCLE_ACTION_MODES = frozenset({"activation", "torque", "mass"})
+_FAST_MUSCLE_ACTION_MODES = frozenset({"activation", "torque", "mass", "musubi"})
 
 
 def uses_fast_muscle_control(cfg: Any) -> bool:
@@ -16,13 +19,12 @@ def uses_fast_muscle_control(cfg: Any) -> bool:
 
 
 def make_default_control_cfg(
-    cfg: Any,
+    cfg: Any, *, observations: FastMuscleObservationSettings | None = None
 ) -> SNUCtrlControlCfg | FastMuscleControlCfg:
     action = ActionSettings.from_env_cfg(cfg)
     if action.type in _FAST_MUSCLE_ACTION_MODES:
         from instantmimic.envs.controls.fast_muscle.config_models import (
             ActivationVisualizationSettings,
-            FastMuscleObservationSettings,
             MuscleSettings,
         )
         from instantmimic.envs.controls.fast_muscle.control import (
@@ -36,10 +38,12 @@ def make_default_control_cfg(
 
         from .render_adapter import SNUFastMuscleRenderAdapter
 
+        if observations is None:
+            raise TypeError("SNU fast control requires resolved observation settings")
         settings = FastMuscleControlSettings.from_validated(
             action=action,
             muscle=MuscleSettings.from_env_cfg(cfg),
-            observations=FastMuscleObservationSettings.from_env_cfg(cfg),
+            observations=observations,
             visualization=ActivationVisualizationSettings.from_env_cfg(cfg),
             character_render_mode=resolve_character_render_mode(cfg),
         )

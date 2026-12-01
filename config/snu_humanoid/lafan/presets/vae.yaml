@@ -1,0 +1,20 @@
+# @package _global_
+# Shared latent-prior settings for SNU humanoid LAFAN VAE variants.
+
+agent:
+  latent_prior:
+    enabled: true
+    latent_dim: 32
+    kl_weight: 0.001
+    ar1_weight: 0.001
+    ar1_phi: 0.99
+    posterior_sample_alpha: 1.0
+    posterior_hidden_dims:
+      - 512
+      - 256
+      - 256
+    prior_hidden_dims:
+      - 512
+      - 256
+      - 256
+    eval_mode: posterior

@@ -3,6 +3,12 @@ defaults:
   - base
   - /freemusco/presets/activation_mode@_global_
   - _self_
+env:
+  observations:
+    muscle_state: false
+    heading_body_state: {}
+    previous_action: false
+    applied_torque: false
 models:
   actor:
     distribution:

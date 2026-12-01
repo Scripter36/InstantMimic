@@ -5,3 +5,43 @@ defaults:
 env:
   action:
     type: musubi
+    space: 284
+    scale: auto
+    state_dependent_scale: false
+    adaptive_scale:
+      enabled: true
+      percentile: 95.0
+      margin: 1.0
+      ema_alpha: 0.05
+      sample_count: 1024
+      batch_size: 1024
+      warmup_updates: 5
+      update_interval: 1
+      min_scale: 0.001
+      update_ratio:
+      - 0.98
+      - 1.02
+    bounds:
+      env_clip: false
+      actor_clip: false
+      chunk_size: 16
+    activation:
+      function: clamp
+      clamp_in_env: true
+  muscle:
+    passive_force:
+      env: false
+      actor: true
+  use_parallelized_kernel_launch: true
+  use_optimized_kernel: true
+agent:
+  rollouts: 8
+  activation_regularization:
+    weight: 0.1
+    target: 0.0
+  activation_bounds:
+    weight: 1.0
+    tolerance_bounds:
+    - 0.0
+    - 0.0
+  value_loss_scale: 3.5

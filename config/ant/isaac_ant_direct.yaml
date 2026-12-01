@@ -7,6 +7,7 @@ schema_version: 1
 seed: 42
 task: "Isaac-Ant-Direct-v0"
 env:
+  schema_version: 2
   seed: ${seed}
   # This Ant asset has primitive collision geoms but no separate visual mesh.
   character_render_mode: collision
@@ -43,7 +44,8 @@ env:
   dof_vel_scale: 0.2
   death_cost: -2.0
   termination_height: 0.31
-  angular_velocity_scale: 1.0
+  observations:
+    angular_velocity_scale: 1.0
   contact_force_scale: 0.1
   log_dir: ""
 

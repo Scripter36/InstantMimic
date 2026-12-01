@@ -9,7 +9,8 @@ from typing import Any
 import numpy as np
 import torch
 
-from instantmimic.envs.control_pipeline import ControlRuntimeSpec
+from instantmimic.envs.control_pipeline import ControlPayload, ControlRuntimeSpec
+from instantmimic.muscle.runtime_specs import MuscleActorRuntimeSpec
 from instantmimic.rl.agent_protocol import ActionScaleAgent
 from instantmimic.rl.checkpoint_io import load_checkpoint_payload
 from instantmimic.rl.env_access import unwrap_env
@@ -24,6 +25,8 @@ class AgentRuntimeSpec:
     policy_action_dim: int
     clamp_mean_min: float = -1.0
     clamp_mean_max: float = 1.0
+    muscle_dynamics_spec: MuscleActorRuntimeSpec | None = None
+    substep_replay_payload_kind: str | None = None
 
 
 def set_seed(seed: int) -> None:
@@ -154,8 +157,12 @@ def _load_env_state_with(
     if not isinstance(payload, dict):
         return False
     env_state = payload.get("env_state")
-    if not isinstance(env_state, dict):
-        return False
+    if env_state is not None and not isinstance(env_state, dict):
+        raise ValueError(
+            f"Checkpoint field 'env_state' must be a mapping: {checkpoint_path}"
+        )
+    # A missing payload still reaches the loader, which decides whether its
+    # environment can run without saved state (adaptive MUSUBI cannot).
     return bool(load_fn(env_state))
 
 
@@ -191,6 +198,32 @@ def sync_agent_action_scales_from_env(agent: Any, env: Any) -> bool:
             )
             synced = True
     return synced
+
+
+def set_musubi_replay_payload(
+    env_raw: Any, activation: torch.Tensor, delta_action: torch.Tensor
+) -> None:
+    """Install one MUSUBI activation and torque residual for the next env step."""
+    env_raw.set_control_payload(ControlPayload("torque", activation, delta_action))
+
+
+def install_musubi_replay_payload(agent: Any, env_raw: Any) -> None:
+    """Install the PPO actor output before advancing the physics control interval."""
+    get_payload = getattr(agent, "get_musubi_substep_replay_payload", None)
+    payload = get_payload() if callable(get_payload) else None
+    if payload is not None:
+        set_musubi_replay_payload(env_raw, *payload)
+
+
+def prepare_musubi_playback_payload(
+    agent: Any, env_raw: Any, observations: torch.Tensor, actions: torch.Tensor
+) -> None:
+    """Derive and install replay from deterministic or sampled playback actions."""
+    make_payload = getattr(agent, "musubi_substep_replay_from_actions", None)
+    if callable(make_payload):
+        payload = make_payload(observations, actions)
+        if payload is not None:
+            set_musubi_replay_payload(env_raw, *payload)
 
 
 def get_env_control_runtime_spec(env: Any) -> ControlRuntimeSpec:
@@ -229,4 +262,6 @@ def resolve_agent_runtime_spec(
         clamp_mean_min=float(resolved_control_spec.clamp_mean_min),
         clamp_mean_max=float(resolved_control_spec.clamp_mean_max),
         policy_action_dim=int(resolved_control_spec.policy_action_dim),
+        muscle_dynamics_spec=resolved_control_spec.muscle_dynamics_spec,
+        substep_replay_payload_kind=resolved_control_spec.substep_replay_payload_kind,
     )

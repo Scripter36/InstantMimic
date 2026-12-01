@@ -17,10 +17,12 @@ from .config_models import (
     MassPosePolicyOutputSettings,
     MuscleNNSettings,
     MuscleSettings,
+    MusubiActionSettings,
     TorqueActionSettings,
     TorqueBoundsSettings,
 )
 from .constants import FORCE_VELOCITY_ACTION_MODES
+from .observation_schema import FAST_KEYS, observation_block
 
 _ACTIVATION_LOWER_BOUND = 0.0
 _ACTIVATION_UPPER_BOUND = 1.0
@@ -79,6 +81,7 @@ def _resolve_bounds(action: ActionConfig) -> TorqueBoundsSettings:
         action,
         (
             TorqueActionSettings,
+            MusubiActionSettings,
             MassActionSettings,
         ),
     ):
@@ -91,7 +94,7 @@ def _authored_scale(action: ActionConfig) -> str | float | tuple[float, ...]:
         return action.policy_output.scale
     if isinstance(
         action,
-        (TorqueActionSettings,),
+        (TorqueActionSettings, MusubiActionSettings),
     ):
         return action.scale
     return 1.0
@@ -177,6 +180,16 @@ class FastMuscleControlSettings:
         visualization: ActivationVisualizationSettings,
         character_render_mode: str,
     ) -> FastMuscleControlSettings:
+        musubi = isinstance(action, MusubiActionSettings)
+        if observations.previous_action == "activation_state" and not musubi:
+            raise ValueError(
+                "observations.previous_action.source='activation_state' requires MUSUBI"
+            )
+        if (
+            observations.actor_context is not None
+            and observations.actor_context != musubi
+        ):
+            raise ValueError("observations.actor_context must be enabled for MUSUBI")
         effective = FastMuscleEffectiveSemantics(
             bounds=_resolve_bounds(action),
             action_scale=_resolve_action_scale(action),
@@ -199,11 +212,18 @@ class FastMuscleControlSettings:
         )
 
     @classmethod
-    def from_cfg(cls, cfg: Any) -> FastMuscleControlSettings:
+    def from_cfg(
+        cls, cfg: Any, *, observations: FastMuscleObservationSettings | None = None
+    ) -> FastMuscleControlSettings:
+        if observations is None:
+            family = "Fast muscle"
+            observations = FastMuscleObservationSettings.from_observations(
+                observation_block(cfg, family, FAST_KEYS), family=family
+            )
         return cls.from_validated(
             action=ActionSettings.from_env_cfg(cfg),
             muscle=MuscleSettings.from_env_cfg(cfg),
-            observations=FastMuscleObservationSettings.from_env_cfg(cfg),
+            observations=observations,
             visualization=ActivationVisualizationSettings.from_env_cfg(cfg),
             character_render_mode=resolve_character_render_mode(cfg),
         )

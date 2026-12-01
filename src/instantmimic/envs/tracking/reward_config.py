@@ -652,6 +652,20 @@ def resolve_reward_settings(
             )
     end_effector = get_block(reward, "end_effector", required=False)
     reference_velocity = get_block(reward, "reference_velocity", required=False)
+    default_seam = (
+        "all_frames"
+        if motion_settings is not None
+        and (
+            motion_settings.loop.smooth
+            or motion_settings.loop.velocity_from_first_frame
+        )
+        else "exclude_last"
+    )
+    seam_policy = get_value(reference_velocity, "seam_policy", default_seam)
+    if seam_policy not in ("all_frames", "exclude_last"):
+        raise ValueError(
+            "env.reward.reference_velocity.seam_policy must be all_frames or exclude_last"
+        )
 
     return RewardSettings(
         body_state_reward=body_state_reward,
@@ -708,14 +722,7 @@ def resolve_reward_settings(
             if reference_velocity is None
             else str(get_value(reference_velocity, "smoothing_mode", "all")).lower()
         ),
-        vel_valid_all=bool(
-            motion_settings is not None
-            and (
-                motion_settings.loop.velocity_from_first_frame
-                or motion_settings.loop.velocity_extrapolate
-                or motion_settings.loop.smooth
-            )
-        ),
+        vel_valid_all=seam_policy == "all_frames",
         power_q=power[0],
         power_beta=power[1],
         power_epsilon=power[2],

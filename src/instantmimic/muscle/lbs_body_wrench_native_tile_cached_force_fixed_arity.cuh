@@ -115,20 +115,12 @@ if (lane_idx < body_count) {
 
 if (lane_idx < muscle_count) {
     const int muscle_idx = muscle_begin + lane_idx;
-    const int64_t offset =
-        static_cast<int64_t>(env_idx) * unit_force_magnitude.strides[0] / sizeof(float) +
-        static_cast<int64_t>(muscle_idx) * unit_force_magnitude.strides[1] / sizeof(float);
-    float force = unit_force_magnitude.data[offset];
+    const int model_muscle = muscle_order.data[muscle_idx];
+    float force = *ARR2_PTR(unit_force_magnitude, float, env_idx, model_muscle);
 #if __INSTANTMIMIC_DIRECT_FORCE__ == 0
-    force *= activation.data[
-        static_cast<int64_t>(env_idx) * activation.strides[0] / sizeof(float) +
-        static_cast<int64_t>(muscle_idx) * activation.strides[1] / sizeof(float)
-    ];
+    force *= *ARR2_PTR(activation, float, env_idx, model_muscle);
     if (include_passive != 0) {
-        force += passive_force_magnitude.data[
-            static_cast<int64_t>(env_idx) * passive_force_magnitude.strides[0] / sizeof(float) +
-            static_cast<int64_t>(muscle_idx) * passive_force_magnitude.strides[1] / sizeof(float)
-        ];
+        force += *ARR2_PTR(passive_force_magnitude, float, env_idx, model_muscle);
     }
 #endif
     s_force[lane_idx] = force;

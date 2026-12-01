@@ -8,7 +8,6 @@ env:
     num_envs: 4096
   low_level_action_space: null
   low_level_residual_scale: 1.0
-  low_level_append_prior_to_obs: true
   command_residual_l2_weight: 0.01
   command_residual_rate_weight: 0.005
   low_level_config_autoload: true
@@ -33,6 +32,19 @@ env:
     motion:
       source: []
   low_level_checkpoint: null
+  observations:
+    low_level:
+      root_target: false
+      joint_state:
+        pose: 6d
+        velocity: qvel
+      future_reference:
+        frames: 1
+        step: 1
+      body_source: all
+      previous_action:
+        source: action
+    prior_mean: {}
 models:
   actor:
     architecture: mlp

@@ -282,7 +282,7 @@ def test_existing_initial_state_contract_can_construct_and_store_samples():
 @pytest.mark.parametrize("variant", ["architecture", "normalizer"])
 def test_frozen_checkpoint_rejects_unsupported_reconstruction_contract(variant):
     from instantmimic.config.loader import load_semantic_config
-    from instantmimic.rl.ppo.latent_prior import _artifact_ppo_model_settings
+    from instantmimic.inference.latent_policy import _artifact_ppo_model_settings
 
     values = artifact_config(False)
     if variant == "architecture":

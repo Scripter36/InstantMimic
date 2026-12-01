@@ -1,0 +1,13 @@
+# @package _global_
+# Canonical FreeMusco configuration.
+defaults:
+  - base
+  - /freemusco/command/ostrich/presets/frozen_latent
+  - _self_
+
+experiment:
+  directory: freemusco/command/ostrich/velocity/frozen_latent
+  write_interval: 3
+  episode_metrics_interval: 3
+  writer_max_queue: 256
+  writer_flush_secs: 120

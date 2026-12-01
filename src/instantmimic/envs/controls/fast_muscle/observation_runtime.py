@@ -11,6 +11,7 @@ from instantmimic.muscle.muscle_qfrc_projector import (
 )
 from instantmimic.muscle.waypoint_wrap import path_velocity_kernel
 
+from .buffer_ops import copy_geometry_context_
 from .tendon_activation_visualizer import TendonActivationVisualizer
 
 
@@ -53,6 +54,8 @@ class FastMuscleObservationMixin:
         *,
         kind: str,
     ) -> torch.Tensor | None:
+        if getattr(self, "_action_mode", None) == "musubi":
+            return self._musubi_substep_activation
         if self._uses_mass_coordinator:
             return self._as_activation_tensor(self._musclenn_last_activation)
         if self._policy_outputs_activation:
@@ -279,37 +282,16 @@ class FastMuscleObservationMixin:
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
         return self.update_muscle_observables()
 
-    def _write_geometry_context_block(
-        self,
-        target: torch.Tensor,
-        offset: int,
-    ) -> int:
-        offset = _controller_type()._copy_float_block_(
+    def _write_geometry_context_block(self, target: torch.Tensor, offset: int) -> int:
+        return copy_geometry_context_(
             target,
             offset,
             self._xpos_flat_view,
-        )
-        offset = _controller_type()._copy_float_block_(
-            target,
-            offset,
             self._xquat_flat_view,
-        )
-        offset = _controller_type()._copy_float_block_(
-            target,
-            offset,
             self._xipos_flat_view,
-        )
-        offset = _controller_type()._copy_float_block_(
-            target,
-            offset,
             self._subtree_com_flat_view,
-        )
-        offset = _controller_type()._copy_float_block_(
-            target,
-            offset,
             self._cdof_flat_view,
         )
-        return offset
 
     def _write_muscle_layer_context_block(
         self,

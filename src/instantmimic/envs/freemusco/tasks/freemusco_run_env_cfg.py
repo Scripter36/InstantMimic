@@ -48,14 +48,11 @@ class FreemuscoRunEnvCfg(DirectRLEnvCfg):
     root_tilt_joint_names: list[str] = field(default_factory=list)
     root_yaw_joint_name: str = ""
     forward_joint_name: str | None = None
-    qpos_observation_skip: str = "first"
     torso_tilt_source: str = "root_tilt_xy"
     forward_velocity_sensor_name: str = "torso_subtreelinvel"
     reset_keyframe_name: str | None = None
     forward_velocity_source: str = "qvel_root_x"
     supports_dynamic_target_forward_velocity: bool = False
-    observation_include_target_forward_velocity: bool = True
-    observation_include_velocity_error: bool = True
     termination_torso_tilt_mode: str = "xy_norm"
 
     reward_mode: str = "track"
@@ -90,6 +87,5 @@ class FreemuscoRunEnvCfg(DirectRLEnvCfg):
     muscle: dict[str, Any] = field(default_factory=dict)
     observations: dict[str, Any] = field(default_factory=dict)
     activation_visualization: dict[str, Any] = field(default_factory=dict)
-    include_muscle_observation_blocks: bool = True
-    include_heading_frame_body_state_obs: bool = False
     character_render_mode: str = "mesh"
+    schema_version: int = 2

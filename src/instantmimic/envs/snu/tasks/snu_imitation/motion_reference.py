@@ -21,6 +21,7 @@ from instantmimic.motion import build_motion_clip_metadata
 from instantmimic.motion.loader import (
     estimate_loaded_motion_frame_count,
     load_bvh_file,
+    resolve_motion_loop_kind,
 )
 
 __all__ = (
@@ -401,6 +402,11 @@ def _set_reward_motion_clip_metadata(
     ).contiguous()
 
 
+# auto: one-step horizon when every clip wraps; loop: always (the v0.2.0 rule
+# for smoothed or first-frame-seam loops); episode: the episode horizon.
+RESET_START_RANGES = ("auto", "loop", "episode")
+
+
 def compute_reset_start_horizon_steps(self) -> int:
     future_horizon = (
         self.observation_settings.future_frames
@@ -408,11 +414,25 @@ def compute_reset_start_horizon_steps(self) -> int:
     )
     reset_cfg = get_block(self.cfg, "reset")
     reset_start_horizon_s = get_value(reset_cfg, "start_horizon_s", None)
-    loop = self.motion_settings.loop
-    loop_reset_range = not self.termination_settings.motion_end and (
-        loop.smooth or loop.velocity_from_first_frame or loop.velocity_extrapolate
-    )
-    if reset_start_horizon_s is None and loop_reset_range:
+    start_range = str(get_value(reset_cfg, "start_range", "auto"))
+    if start_range not in RESET_START_RANGES:
+        raise ValueError(
+            f"env.reset.start_range must be one of {RESET_START_RANGES}, "
+            f"got {start_range!r}"
+        )
+    if (
+        reset_start_horizon_s is None
+        and not self.termination_settings.motion_end
+        and start_range != "episode"
+        and (
+            start_range == "loop"
+            or all(
+                resolve_motion_loop_kind(source, self.motion_settings.loop.kind)
+                == "wrap"
+                for source in self._resolved_motion_sources
+            )
+        )
+    ):
         return 1
     if reset_start_horizon_s is None:
         base_horizon_steps = int(self.max_episode_length)
@@ -447,7 +467,8 @@ def load_single_motion_reference_data(
         model=self.model,
         target_dt=resolved_target_dt,
         loop_boundary_vel_from_first_frame=loop.velocity_from_first_frame,
-        loop_boundary_vel_extrapolate=loop.velocity_extrapolate,
+        loop_kind=loop.kind,
+        velocity_source=settings.velocity_source,
         smooth_cycle=loop.smooth,
         smooth_cycle_blend_frames=loop.blend_frames,
         smooth_cycle_mode=loop.mode,
@@ -582,6 +603,7 @@ def _load_substep_reward_reference_data(
             motion_file,
             target_dt=target_dt,
             smooth_cycle=self.motion_settings.loop.smooth,
+            loop_kind=self.motion_settings.loop.kind,
         )
         for motion_file in motion_files
     ]
@@ -693,6 +715,7 @@ def load_motion_reference_data(
                 motion_file,
                 target_dt=float(self.step_dt),
                 smooth_cycle=self.motion_settings.loop.smooth,
+                loop_kind=self.motion_settings.loop.kind,
             )
             for motion_file in motion_files
         ]

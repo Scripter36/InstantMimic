@@ -5,6 +5,7 @@ schema_version: 1
 seed: -1
 task: SNU-Imitation-v0
 env:
+  schema_version: 2
   sim:
     mjcf_path: data/snu_humanoid/mjcf/humanoid.xml
     hz: 120
@@ -69,9 +70,10 @@ env:
       Character1_LeftArm: ArmL
       Character1_LeftForeArm: ForeArmL
       Character1_LeftHand: HandL
+    velocity_source: derive
     loop:
-      velocity_extrapolate: false
-      velocity_from_first_frame: false
+      kind: auto
+      velocity_from_first_frame: true
       smooth: true
       blend_frames: 30
   spawn_offset:
@@ -102,11 +104,15 @@ env:
       beta: 1.0
       epsilon: 1.0e-06
   observations:
-    joint_pose: 6d
-    future_mode: phc_v6
-    future_frames: 3
-    future_frame_step: 1
-    previous_action: null
+    root_target: {}
+    joint_state:
+      pose: 6d
+      velocity: qvel
+    future_reference:
+      frames: 3
+      step: 1
+    body_source: all
+    previous_action: false
   termination:
     min_torso_height: 0.0
     nonfinite: true

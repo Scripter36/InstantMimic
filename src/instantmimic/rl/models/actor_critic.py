@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -12,8 +13,12 @@ import torch.nn as nn
 from instantmimic.utils.policy_mean_contract import register_policy_mean_methods
 
 from .actor_critic_shared import (
+    aligned_first_layer_sequential_forward,
+    aligned_linear,
     bounded_log_std,
     build_trunk,
+    fused_linear_pair,
+    is_plain_unhooked_linear,
     log_std_raw_from_bounded,
     physical_log_std,
     resolve_log_std_bound_mode,
@@ -29,8 +34,16 @@ from .distributions import (
 _LOGGER = logging.getLogger(__name__)
 
 
+LbsForceCache = tuple[torch.Tensor, torch.Tensor]
+
+
 class ActorCritic(nn.Module):
     """Shared or separate Gaussian actor and scalar critic networks."""
+
+    # Before each update PPO recomputes the rollout likelihoods. False reuses
+    # the update's own policy evaluation. True calls the actor-only
+    # ``evaluate_old_policy_log_probs`` instead; subclasses inherit the choice.
+    actor_only_old_policy_refresh: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -354,28 +367,101 @@ class ActorCritic(nn.Module):
         autocast context avoids retaining stale weight casts across optimizer
         steps and avoids no-grad casts leaking into gradient-enabled updates.
         """
+        return self._mlp_forward_with(inputs, module)
+
+    def _mlp_forward_with(
+        self, inputs: torch.Tensor, forward: Callable[[torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
         if self._policy_mlp_dtype_in_effect(inputs.device.type) is None:
-            return module(inputs)
+            return forward(inputs)
         with torch.autocast(
             device_type=inputs.device.type,
             dtype=self.policy_mlp_dtype,
             enabled=self.policy_mlp_dtype != torch.float32,
             cache_enabled=False,
         ):
-            outputs = module(inputs)
+            outputs = forward(inputs)
         return outputs.float()
+
+    def _mlp_trunk_and_head(
+        self,
+        trunk: nn.Module,
+        head: nn.Module,
+        inputs: torch.Tensor,
+        *,
+        align_in: int = 8,
+        align_out: int = 1,
+        pad_inputs: bool = False,
+    ) -> torch.Tensor:
+        """Run trunk + head in one precision scope, keeping hidden features in MLP dtype."""
+        if self._policy_mlp_dtype_in_effect(inputs.device.type) is None:
+            features = aligned_first_layer_sequential_forward(
+                trunk, inputs, align_in=align_in, pad_inputs=pad_inputs
+            )
+            return aligned_linear(features, head, align_out=align_out)
+        with torch.autocast(
+            device_type=inputs.device.type,
+            dtype=self.policy_mlp_dtype,
+            enabled=self.policy_mlp_dtype != torch.float32,
+            cache_enabled=False,
+        ):
+            features = aligned_first_layer_sequential_forward(
+                trunk, inputs, align_in=align_in, pad_inputs=pad_inputs
+            )
+            outputs = aligned_linear(features, head, align_out=align_out)
+        return outputs.float()
+
+    def _mlp_trunk_and_head_pair(
+        self,
+        trunk: nn.Module | None,
+        head_a: nn.Module,
+        head_b: nn.Module,
+        inputs: torch.Tensor,
+        *,
+        align_in: int = 8,
+        align_out: int = 8,
+        pad_inputs: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run a trunk and sibling linear heads in one precision scope."""
+
+        def forward(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            if trunk is not None:
+                x = aligned_first_layer_sequential_forward(
+                    trunk, x, align_in=align_in, pad_inputs=pad_inputs
+                )
+            return fused_linear_pair(x, head_a, head_b, align_out=align_out)
+
+        if self._policy_mlp_dtype_in_effect(inputs.device.type) is None:
+            return forward(inputs)
+        with torch.autocast(
+            device_type=inputs.device.type,
+            dtype=self.policy_mlp_dtype,
+            enabled=self.policy_mlp_dtype != torch.float32,
+            cache_enabled=False,
+        ):
+            out_a, out_b = forward(inputs)
+        return out_a.float(), out_b.float()
+
+    @property
+    def supports_aligned_padded_obs(self) -> bool:
+        return type(self) is ActorCritic and not self._asymmetric_observations
 
     def _actor_features(self, main_obs: torch.Tensor) -> torch.Tensor:
         if self._asymmetric_observations:
             main_obs = main_obs[..., : self.actor_obs_dim]
-        return self._mlp_forward(self.actor_trunk, main_obs)
+        return self._mlp_forward_with(
+            main_obs,
+            lambda x: aligned_first_layer_sequential_forward(self.actor_trunk, x),
+        )
 
     def _critic_features(self, main_obs: torch.Tensor) -> torch.Tensor:
         if self._asymmetric_observations:
             main_obs = main_obs[
                 ..., self.actor_obs_dim : self.actor_obs_dim + self.critic_obs_dim
             ]
-        return self._mlp_forward(self.trunk, main_obs)
+        return self._mlp_forward_with(
+            main_obs, lambda x: aligned_first_layer_sequential_forward(self.trunk, x)
+        )
 
     def _actor_critic_features(
         self, main_obs: torch.Tensor
@@ -483,7 +569,12 @@ class ActorCritic(nn.Module):
         return self._std_stats_from_log_std(log_std)
 
     def _policy_mean_from_features(self, features: torch.Tensor) -> torch.Tensor:
-        return self._mlp_forward(self.policy_head, features) * self.action_mean_scale
+        return (
+            self._mlp_forward_with(
+                features, lambda x: aligned_linear(x, self.policy_head)
+            )
+            * self.action_mean_scale
+        )
 
     def _standard_policy_mean_from_features(
         self, features: torch.Tensor
@@ -547,6 +638,19 @@ class ActorCritic(nn.Module):
                 "State-dependent sigma requested, but log_std_head is unavailable."
             )
         raw_log_std = self._mlp_forward(self.log_std_head, features)
+        return self._state_dependent_policy_log_std_from_raw(
+            raw_log_std,
+            features,
+            out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
+        )
+
+    def _state_dependent_policy_log_std_from_raw(
+        self,
+        raw_log_std: torch.Tensor,
+        features: torch.Tensor,
+        *,
+        out_raw_log_std_bound_stats: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if out_raw_log_std_bound_stats is not None:
             if out_raw_log_std_bound_stats.numel() not in {4, 5}:
                 raise ValueError(
@@ -696,18 +800,96 @@ class ActorCritic(nn.Module):
         self.act_into(obs, out_actions, out_log_probs, out_values)
         return out_actions, out_log_probs, out_values
 
+    def _policy_eval_distribution(
+        self,
+        features: torch.Tensor,
+        *,
+        out_policy_mean: torch.Tensor | None = None,
+        out_policy_log_std: torch.Tensor | None = None,
+        out_raw_log_std_bound_stats: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        standard_log_std = type(self)._policy_log_std is ActorCritic._policy_log_std
+        fused_heads = (
+            features.is_cuda
+            and self._uses_state_dependent_sigma
+            and self.log_std_bound_loss_weight == 0.0
+            and standard_log_std
+            and type(self)._policy_mean_from_features
+            is ActorCritic._policy_mean_from_features
+            and is_plain_unhooked_linear(self.policy_head)
+            and is_plain_unhooked_linear(self.log_std_head)
+        )
+        if fused_heads:
+            raw_mean, raw_log_std = self._mlp_trunk_and_head_pair(
+                None, self.policy_head, self.log_std_head, features
+            )
+            raw_mean = raw_mean * self.action_mean_scale
+        else:
+            raw_mean = self._policy_mean_from_features(features)
+        mean = raw_mean
+        if self.clamp_mean:
+            mean = mean.clamp(self.clamp_mean_min, self.clamp_mean_max)
+        if fused_heads:
+            log_std = self._state_dependent_policy_log_std_from_raw(
+                raw_log_std,
+                features,
+                out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
+            )
+        elif self._uses_state_dependent_sigma or not standard_log_std:
+            log_std = self._policy_log_std(
+                mean,
+                features=features,
+                out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
+            )
+        else:
+            if out_raw_log_std_bound_stats is not None:
+                out_raw_log_std_bound_stats.zero_()
+            log_std = self._physical_log_std()
+        if out_policy_mean is not None:
+            out_policy_mean.copy_(mean)
+        if out_policy_log_std is not None:
+            out_policy_log_std.copy_(log_std.expand_as(mean))
+        return mean, log_std, raw_mean
+
+    def evaluate_old_policy_log_probs(
+        self,
+        obs: torch.Tensor,
+        actions: torch.Tensor,
+        *,
+        pre_squash_actions: torch.Tensor | None = None,
+        out_policy_mean: torch.Tensor | None = None,
+        out_policy_log_std: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Recompute rollout likelihoods without evaluating the critic."""
+        mean, log_std, _ = self._policy_eval_distribution(
+            self._actor_features(obs),
+            out_policy_mean=out_policy_mean,
+            out_policy_log_std=out_policy_log_std,
+        )
+        return gaussian_tanh_log_prob(
+            actions,
+            mean,
+            log_std,
+            log_std.exp(),
+            squash=self.squash_actions,
+            epsilon=self._squash_epsilon,
+            **(
+                {"pre_squash_actions": pre_squash_actions}
+                if pre_squash_actions is not None
+                else {}
+            ),
+        )
+
     def _evaluate_policy_terms(
         self,
         obs: torch.Tensor,
         actions: torch.Tensor,
         *,
         pre_squash_actions: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         actor_features, critic_features = self._actor_critic_features(obs)
-        mean = self._policy_mean_from_features(actor_features)
-        if self.clamp_mean:
-            mean = mean.clamp(self.clamp_mean_min, self.clamp_mean_max)
-        log_std = self._policy_log_std(mean, features=actor_features)
+        mean, log_std, _ = self._policy_eval_distribution(actor_features)
         log_prob = gaussian_tanh_log_prob(
             actions,
             mean,
@@ -721,7 +903,7 @@ class ActorCritic(nn.Module):
                 else {}
             ),
         )
-        entropy = diagonal_gaussian_entropy(log_std)
+        entropy = diagonal_gaussian_entropy(log_std).expand_as(actions[..., :1])
         values = self._mlp_forward(self.value_head, critic_features)
         return log_prob, values, entropy
 
@@ -734,6 +916,7 @@ class ActorCritic(nn.Module):
         out_policy_mean: torch.Tensor | None = None,
         out_policy_log_std: torch.Tensor | None = None,
         out_raw_log_std_bound_stats: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -749,6 +932,11 @@ class ActorCritic(nn.Module):
             out_policy_mean=out_policy_mean,
             out_policy_log_std=out_policy_log_std,
             out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
+            **(
+                {"lbs_force_cache": lbs_force_cache}
+                if lbs_force_cache is not None
+                else {}
+            ),
         )[:6]
 
     def _evaluate_policy_terms_with_std_stats_and_mean(
@@ -760,6 +948,7 @@ class ActorCritic(nn.Module):
         out_policy_mean: torch.Tensor | None = None,
         out_policy_log_std: torch.Tensor | None = None,
         out_raw_log_std_bound_stats: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -770,22 +959,12 @@ class ActorCritic(nn.Module):
         torch.Tensor,
     ]:
         actor_features, critic_features = self._actor_critic_features(obs)
-        mean = self._policy_mean_from_features(actor_features)
-        raw_mean = mean
-        if self.clamp_mean:
-            mean = mean.clamp(self.clamp_mean_min, self.clamp_mean_max)
-        log_std = self._policy_log_std(
-            mean,
-            features=actor_features,
+        mean, log_std, raw_mean = self._policy_eval_distribution(
+            actor_features,
+            out_policy_mean=out_policy_mean,
+            out_policy_log_std=out_policy_log_std,
             out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
         )
-        if out_policy_mean is not None:
-            if out_policy_log_std is None:
-                raise ValueError(
-                    "Policy mean and log-std outputs must be supplied together"
-                )
-            out_policy_mean.copy_(mean)
-            out_policy_log_std.copy_(log_std)
         std = log_std.exp()
         std_mean, std_min, std_max = self._std_stats_from_std(std)
         log_prob = gaussian_tanh_log_prob(
@@ -801,7 +980,7 @@ class ActorCritic(nn.Module):
                 else {}
             ),
         )
-        entropy = diagonal_gaussian_entropy(log_std)
+        entropy = diagonal_gaussian_entropy(log_std).expand_as(actions[..., :1])
         values = self._mlp_forward(self.value_head, critic_features)
         return log_prob, values, entropy, std_mean, std_min, std_max, raw_mean
 
@@ -821,6 +1000,7 @@ class ActorCritic(nn.Module):
         out_policy_mean: torch.Tensor | None = None,
         out_policy_log_std: torch.Tensor | None = None,
         out_raw_log_std_bound_stats: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -841,6 +1021,11 @@ class ActorCritic(nn.Module):
                 out_policy_mean=out_policy_mean,
                 out_policy_log_std=out_policy_log_std,
                 out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
+                **(
+                    {"lbs_force_cache": lbs_force_cache}
+                    if lbs_force_cache is not None
+                    else {}
+                ),
             )
         )
         aux_loss = self._activation_regularization_loss(mean)
@@ -852,11 +1037,17 @@ class ActorCritic(nn.Module):
         actions: torch.Tensor,
         *,
         pre_squash_actions: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
         policy_aux: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         terms = self.evaluate_with_aux_losses_and_std_stats(
             obs,
             actions,
+            **(
+                {"lbs_force_cache": lbs_force_cache}
+                if lbs_force_cache is not None
+                else {}
+            ),
             pre_squash_actions=pre_squash_actions,
             policy_aux=policy_aux,
         )
@@ -879,6 +1070,7 @@ class ActorCritic(nn.Module):
         out_policy_mean: torch.Tensor | None = None,
         out_policy_log_std: torch.Tensor | None = None,
         out_raw_log_std_bound_stats: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
     ) -> None:
         log_prob, values, entropy, aux_loss, std_mean, std_min, std_max = (
             self.evaluate_with_aux_losses_and_std_stats(
@@ -889,6 +1081,11 @@ class ActorCritic(nn.Module):
                 out_policy_mean=out_policy_mean,
                 out_policy_log_std=out_policy_log_std,
                 out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
+                **(
+                    {"lbs_force_cache": lbs_force_cache}
+                    if lbs_force_cache is not None
+                    else {}
+                ),
             )
         )
         out_log_probs.copy_(log_prob)
@@ -909,11 +1106,17 @@ class ActorCritic(nn.Module):
         out_aux_loss: torch.Tensor,
         *,
         pre_squash_actions: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
         policy_aux: torch.Tensor | None = None,
     ) -> None:
         log_prob, values, entropy, aux_loss = self.evaluate_with_aux_losses(
             obs,
             actions,
+            **(
+                {"lbs_force_cache": lbs_force_cache}
+                if lbs_force_cache is not None
+                else {}
+            ),
             pre_squash_actions=pre_squash_actions,
             policy_aux=policy_aux,
         )
@@ -931,6 +1134,7 @@ class ActorCritic(nn.Module):
         out_entropy: torch.Tensor,
         *,
         pre_squash_actions: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
         policy_aux: torch.Tensor | None = None,
     ) -> None:
         if policy_aux is not None:
@@ -938,6 +1142,11 @@ class ActorCritic(nn.Module):
         log_prob, values, entropy = self._evaluate_policy_terms(
             obs,
             actions,
+            **(
+                {"lbs_force_cache": lbs_force_cache}
+                if lbs_force_cache is not None
+                else {}
+            ),
             **(
                 {"pre_squash_actions": pre_squash_actions}
                 if pre_squash_actions is not None
@@ -954,6 +1163,7 @@ class ActorCritic(nn.Module):
         actions: torch.Tensor,
         *,
         pre_squash_actions: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
         policy_aux: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if policy_aux is not None:
@@ -961,6 +1171,11 @@ class ActorCritic(nn.Module):
         return self._evaluate_policy_terms(
             obs,
             actions,
+            **(
+                {"lbs_force_cache": lbs_force_cache}
+                if lbs_force_cache is not None
+                else {}
+            ),
             **(
                 {"pre_squash_actions": pre_squash_actions}
                 if pre_squash_actions is not None
@@ -983,6 +1198,7 @@ class ActorCritic(nn.Module):
         out_policy_mean: torch.Tensor | None = None,
         out_policy_log_std: torch.Tensor | None = None,
         out_raw_log_std_bound_stats: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
         policy_aux: torch.Tensor | None = None,
     ) -> None:
         if policy_aux is not None:
@@ -994,6 +1210,11 @@ class ActorCritic(nn.Module):
                 out_policy_mean=out_policy_mean,
                 out_policy_log_std=out_policy_log_std,
                 out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
+                **(
+                    {"lbs_force_cache": lbs_force_cache}
+                    if lbs_force_cache is not None
+                    else {}
+                ),
                 **(
                     {"pre_squash_actions": pre_squash_actions}
                     if pre_squash_actions is not None
@@ -1017,6 +1238,7 @@ class ActorCritic(nn.Module):
         out_policy_mean: torch.Tensor | None = None,
         out_policy_log_std: torch.Tensor | None = None,
         out_raw_log_std_bound_stats: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
         policy_aux: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
@@ -1035,11 +1257,35 @@ class ActorCritic(nn.Module):
             out_policy_log_std=out_policy_log_std,
             out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
             **(
+                {"lbs_force_cache": lbs_force_cache}
+                if lbs_force_cache is not None
+                else {}
+            ),
+            **(
                 {"pre_squash_actions": pre_squash_actions}
                 if pre_squash_actions is not None
                 else {}
             ),
         )
+
+    @property
+    def supports_critic_only_bootstrap(self) -> bool:
+        return type(self) is ActorCritic
+
+    def critic_values_into(self, obs: torch.Tensor, out_values: torch.Tensor) -> None:
+        features = self._critic_features(obs)
+        if (
+            self._use_standard_policy_fast_path
+            and self._policy_mlp_dtype_in_effect(features.device.type) is None
+        ):
+            torch.addmm(
+                self.value_head.bias,
+                features,
+                self.value_head.weight.t(),
+                out=out_values,
+            )
+        else:
+            out_values.copy_(self._mlp_forward(self.value_head, features))
 
     def _act_into_standard_fast(
         self,
@@ -1087,15 +1333,16 @@ class ActorCritic(nn.Module):
         self,
         *,
         features: torch.Tensor,
-        value_features: torch.Tensor,
+        value_features: torch.Tensor | None,
         mean: torch.Tensor,
         out_actions: torch.Tensor,
         out_log_probs: torch.Tensor,
-        out_values: torch.Tensor,
+        out_values: torch.Tensor | None,
         eps: torch.Tensor | None,
         out_policy_mean: torch.Tensor | None = None,
         out_policy_log_std: torch.Tensor | None = None,
         out_pre_squash_actions: torch.Tensor | None = None,
+        action_bounds: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if self.clamp_mean:
             mean = mean.clamp(self.clamp_mean_min, self.clamp_mean_max)
@@ -1109,6 +1356,10 @@ class ActorCritic(nn.Module):
         if eps is None:
             eps = torch.randn_like(out_actions)
         out_actions.addcmul_(std, eps)
+        if action_bounds is not None:
+            lower, upper = action_bounds
+            out_actions.clamp_(min=lower, max=upper)
+            eps = (out_actions - mean) / std
         log_det_jacobian = None
         if out_pre_squash_actions is not None:
             out_pre_squash_actions.copy_(out_actions)
@@ -1125,7 +1376,9 @@ class ActorCritic(nn.Module):
         )
         if log_det_jacobian is not None:
             out_log_probs.sub_(torch.sum(log_det_jacobian, dim=-1, keepdim=True))
-        out_values.copy_(self._mlp_forward(self.value_head, value_features))
+        if out_values is not None:
+            assert value_features is not None
+            out_values.copy_(self._mlp_forward(self.value_head, value_features))
         return mean
 
     def act_into(

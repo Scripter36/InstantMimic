@@ -51,6 +51,11 @@ class ActivationRegularizationConfig(Settings):
     target: Number
 
 
+class ActivationBoundsConfig(Settings):
+    weight: Number
+    tolerance_bounds: tuple[Number, Number]
+
+
 class InitialStateConfig(Settings):
     learning_rate: Number | None = None
     initial_log_std: Number | None = None
@@ -104,6 +109,7 @@ class PpoAgentConfig(CommonAgentConfig):
     latent_prior: LatentPriorConfig | None = None
     initial_state: InitialStateConfig | None = None
     activation_regularization: ActivationRegularizationConfig | None = None
+    activation_bounds: ActivationBoundsConfig | None = None
 
 
 type AgentConfig = PpoAgentConfig | CommonAgentConfig

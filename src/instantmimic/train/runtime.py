@@ -77,16 +77,21 @@ from instantmimic.train.objective import (
     _active_elapsed_seconds,
 )
 from instantmimic.train.playback import PostTrainingPlaybackRunner
-from instantmimic.train.rollout import RolloutRuntime
+from instantmimic.train.rollout import EpisodeTotals, RolloutRuntime
 from instantmimic.train.run_plan import (
     TrainingOrchestrationPlan,
     TrainVideoPlan,
     create_semantic_experiment_context,
 )
 from instantmimic.train.update import (
+    _adaptive_torque_scale_enabled,
+    _adaptive_torque_scale_update_graph_ready,
+    _callable_accepts_kwarg,
     _configure_musclenn_update_runtime,
     _maybe_update_adaptive_sampling_after_rollout,
     _maybe_update_motion_plr_after_policy_update,
+    _resolve_adaptive_torque_scale_owner,
+    _run_post_update_adaptive_torque_scale,
     _run_training_update_cycle,
 )
 from instantmimic.train.video_recorder import TrainIterationVideoRecorder
@@ -253,6 +258,303 @@ class _TrainingFpsWindow:
         self._boundaries.append(boundary)
 
 
+class _AsyncEpisodeTotalsReader:
+    """Overlap episode-stats GPU reductions and DtoH copy with the PPO update.
+
+    Rollout writes ``rollout_runtime.stats`` and the policy update never reads
+    or mutates it. Enqueueing the 3 scalar reductions, non-blocking pinned DtoH
+    copy, and counter resets right before the policy update lets the transfer
+    complete before the update returns so post-update metric consumption does
+    not stall the GPU.
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self._device = device
+        self._pending = False
+        self._zeros_pending = False
+        self._pinned_totals: torch.Tensor | None = None
+        self._ready_event: torch.cuda.Event | None = None
+        self._totals_stream: torch.cuda.Stream | None = None
+        self._zeros_done_event: torch.cuda.Event | None = None
+        if device.type == "cuda":
+            self._pinned_totals = torch.empty(3, dtype=torch.float32, pin_memory=True)
+            self._ready_event = torch.cuda.Event(enable_timing=False)
+            self._totals_stream = torch.cuda.Stream(device=device)
+            self._zeros_done_event = torch.cuda.Event(enable_timing=False)
+
+    def synchronize(self) -> None:
+        if self._totals_stream is not None and (self._pending or self._zeros_pending):
+            self._totals_stream.synchronize()
+
+    def begin(self, rollout_runtime: Any) -> bool:
+        if (
+            self._pending
+            or self._pinned_totals is None
+            or self._ready_event is None
+            or self._totals_stream is None
+            or self._zeros_done_event is None
+            or self._device.type != "cuda"
+        ):
+            return False
+        stats = getattr(rollout_runtime, "stats", None)
+        if stats is None:
+            return False
+        finished_count = getattr(stats, "finished_count", None)
+        finished_reward = getattr(stats, "finished_reward", None)
+        finished_timesteps = getattr(stats, "finished_timesteps", None)
+        totals = getattr(stats, "totals", None)
+        if not (
+            torch.is_tensor(finished_count)
+            and torch.is_tensor(finished_reward)
+            and torch.is_tensor(finished_timesteps)
+            and torch.is_tensor(totals)
+            and finished_count.is_cuda
+            and finished_reward.is_cuda
+            and finished_timesteps.is_cuda
+            and totals.is_cuda
+            and totals.numel() >= 3
+        ):
+            return False
+        producer_stream = getattr(rollout_runtime, "torch_stream", None)
+        if producer_stream is None:
+            producer_stream = torch.cuda.current_stream(self._device)
+        # Run on a dedicated side stream so the policy update does not wait on
+        # the episode-stats reductions or host copy.
+        self._totals_stream.wait_stream(producer_stream)
+        with torch.cuda.stream(self._totals_stream):
+            torch.sum(finished_count, dim=0, dtype=torch.float32, out=totals[0])
+            torch.sum(finished_reward, dim=0, out=totals[1])
+            torch.sum(finished_timesteps, dim=0, out=totals[2])
+            self._pinned_totals.copy_(totals[:3], non_blocking=True)
+            self._ready_event.record(self._totals_stream)
+            finished_reward.zero_()
+            finished_timesteps.zero_()
+            finished_count.zero_()
+            self._zeros_done_event.record(self._totals_stream)
+        self._pending = True
+        self._zeros_pending = True
+        return True
+
+    def wait_for_zero_before_rollout(self, rollout_runtime: Any) -> None:
+        if (
+            not self._zeros_pending
+            or self._zeros_done_event is None
+            or self._device.type != "cuda"
+        ):
+            return
+        self._zeros_pending = False
+        rollout_stream = getattr(rollout_runtime, "torch_stream", None)
+        if rollout_stream is None:
+            rollout_stream = torch.cuda.current_stream(self._device)
+        rollout_stream.wait_event(self._zeros_done_event)
+
+    def consume(self, rollout_runtime: Any) -> EpisodeTotals:
+        if not self._pending:
+            if (
+                self._zeros_pending
+                and self._zeros_done_event is not None
+                and self._device.type == "cuda"
+            ):
+                self._zeros_pending = False
+                torch.cuda.current_stream(self._device).wait_event(
+                    self._zeros_done_event
+                )
+            return rollout_runtime.consume_episode_totals()
+        assert self._pinned_totals is not None
+        assert self._ready_event is not None
+        self._pending = False
+        self._ready_event.synchronize()
+        return EpisodeTotals(
+            count=int(self._pinned_totals[0].item()),
+            reward_total=float(self._pinned_totals[1].item()),
+            timestep_total=float(self._pinned_totals[2].item()),
+        )
+
+
+def _can_prelaunch_next_rollout(
+    *,
+    device: torch.device,
+    next_rollout_idx: int,
+    total_rollouts: int,
+    rollout_runtime: Any,
+    train_full_video_recorder: Any | None,
+    episode_threshold_enabled: bool,
+    objective_state: Any,
+    objective_warmup_rollouts: int,
+    checkpoint_due: bool,
+    clip_failure_benchmark_due: bool,
+    train_video_due: bool,
+    capture_best_candidate_ran: bool,
+    flush_best_ran: bool,
+) -> bool:
+    """Whether the next fused CUDA-graph rollout can launch before host logging."""
+    if device.type != "cuda" or next_rollout_idx >= total_rollouts:
+        return False
+    if getattr(rollout_runtime, "rollout_graph", None) is None:
+        return False
+    if getattr(rollout_runtime, "use_step_rollout_graphs", False):
+        return False
+    if getattr(rollout_runtime, "detailed_nsys_nvtx", False):
+        return False
+    if train_full_video_recorder is not None or episode_threshold_enabled:
+        return False
+    if objective_state.threshold_reached or objective_state.timed_out:
+        return False
+    if objective_state.enabled and next_rollout_idx == objective_warmup_rollouts:
+        return False
+    if (
+        checkpoint_due
+        or clip_failure_benchmark_due
+        or train_video_due
+        or capture_best_candidate_ran
+        or flush_best_ran
+    ):
+        return False
+    return True
+
+
+def _can_prelaunch_next_rollout_during_update(
+    *,
+    training_stage: str,
+    agent_algorithm: str,
+    agent: Any,
+    env_raw_for_agent: Any,
+    rollout_runtime: Any,
+    eval_controller: Any,
+    checkpoint_controller: Any,
+    best_checkpoint_flush_due: bool,
+    metrics_sync_due: bool,
+    logging_due: bool,
+    iteration_index: int,
+    total_rollouts: int,
+    device: torch.device,
+    next_rollout_idx: int,
+    train_full_video_recorder: Any | None,
+    episode_threshold_enabled: bool,
+    objective_state: Any,
+    objective_warmup_rollouts: int,
+    checkpoint_due: bool,
+    clip_failure_benchmark_due: bool,
+    train_video_due: bool,
+) -> tuple[bool, bool]:
+    """Return ``(can_prelaunch, run_adaptive_torque_scale_in_callback)``.
+
+    Queues ``copy_obs`` and the next fused rollout graph onto the shared CUDA
+    stream immediately after the PPO update graph is launched (before waiting
+    on ``_update_summary_done_event``), removing the ``U -> R`` GPU idle bubble
+    while preserving exact FIFO stream order and update metrics.
+
+    An adaptive MUSUBI torque scale must be refreshed from the finished rollout
+    before ``copy_obs`` overwrites its first observation slot and before the
+    next rollout samples actions. The callback queues that refresh first, which
+    is only possible once its update graph has been captured; until then the
+    next rollout is not prelaunched.
+    """
+    if training_stage != "full" or str(agent_algorithm).strip().lower() != "ppo":
+        return False, False
+    if metrics_sync_due or logging_due:
+        return False, False
+    if objective_state.enabled:
+        return False, False
+    if (
+        getattr(checkpoint_controller, "best_pending", False)
+        and best_checkpoint_flush_due
+    ):
+        return False, False
+    if not _can_prelaunch_next_rollout(
+        device=device,
+        next_rollout_idx=next_rollout_idx,
+        total_rollouts=total_rollouts,
+        rollout_runtime=rollout_runtime,
+        train_full_video_recorder=train_full_video_recorder,
+        episode_threshold_enabled=episode_threshold_enabled,
+        objective_state=objective_state,
+        objective_warmup_rollouts=objective_warmup_rollouts,
+        checkpoint_due=checkpoint_due,
+        clip_failure_benchmark_due=clip_failure_benchmark_due,
+        train_video_due=train_video_due,
+        capture_best_candidate_ran=False,
+        flush_best_ran=False,
+    ):
+        return False, False
+    rollout_stream = getattr(rollout_runtime, "torch_stream", None)
+    update_stream = getattr(agent, "_update_torch_stream", None)
+    if rollout_stream is None or update_stream is not rollout_stream:
+        return False, False
+    if (
+        getattr(agent, "_update_graph", None) is None
+        or getattr(agent, "_detailed_nvtx", False)
+        or getattr(agent, "fail_on_nonfinite_update", False)
+        or getattr(agent, "initial_state_learner", None) is not None
+    ):
+        return False, False
+    # An iteration-interval evaluation only blocks the iterations it is due on
+    # (checked below); a time-interval one can become due after any update.
+    eval_plan = getattr(eval_controller, "plan", None)
+    if getattr(eval_plan, "interval_seconds", None) is not None:
+        return False, False
+    if bool(getattr(eval_controller, "has_pending_eval", False)):
+        return False, False
+    due_by_iteration = getattr(eval_controller, "due_by_iteration", None)
+    if callable(due_by_iteration) and due_by_iteration(iteration_index, total_rollouts):
+        return False, False
+    requires_policy_scores = getattr(
+        env_raw_for_agent, "adaptive_sampling_requires_policy_scores", None
+    )
+    if callable(requires_policy_scores) and bool(requires_policy_scores()):
+        return False, False
+    fast_muscle = getattr(env_raw_for_agent, "fast_muscle", None)
+    optimize_muscle_nn = getattr(env_raw_for_agent, "optimize_muscle_nn", None)
+    if callable(optimize_muscle_nn):
+        is_configured = getattr(fast_muscle, "_musclenn_update_is_configured", None)
+        if not callable(is_configured) or bool(is_configured()):
+            return False, False
+    if not _callable_accepts_kwarg(agent.update, "on_graph_launched"):
+        return False, False
+    scale_owner = _resolve_adaptive_torque_scale_owner(env_raw_for_agent)
+    if scale_owner is None:
+        return True, False
+    if not callable(getattr(scale_owner, "adaptive_torque_scale_enabled", None)):
+        # The owner cannot say whether its scale adapts: do not reorder.
+        return False, False
+    if not _adaptive_torque_scale_enabled(env_raw_for_agent):
+        return True, False
+    if not _adaptive_torque_scale_update_graph_ready(env_raw_for_agent):
+        return False, False
+    return True, True
+
+
+def _queue_next_rollout_after_update_launch(
+    *,
+    training_stage: str,
+    agent: Any,
+    env_raw_for_agent: Any,
+    rollout_runtime: Any,
+    obs_buffer: torch.Tensor,
+    rollouts: int,
+    async_episode_totals: Any,
+    update_adaptive_torque_scale: bool,
+) -> None:
+    """Queue the next rollout behind the launched update graph.
+
+    Stream order is: adaptive torque scale update from the finished rollout
+    (when enabled), ``copy_obs`` into slot zero, then the next rollout.
+    """
+    with torch.cuda.stream(rollout_runtime.torch_stream):
+        if update_adaptive_torque_scale:
+            _run_post_update_adaptive_torque_scale(
+                training_stage=training_stage,
+                agent=agent,
+                env_raw_for_agent=env_raw_for_agent,
+                rollout_obs=obs_buffer[:rollouts],
+                last_losses={},
+                collect_metrics=False,
+            )
+        obs_buffer[0].copy_(obs_buffer[rollouts])
+        async_episode_totals.wait_for_zero_before_rollout(rollout_runtime)
+        rollout_runtime.collect()
+
+
 def _format_compact_count(value: int) -> str:
     """Human-friendly compact count (K/M/G suffix)."""
     units = ("", "K", "M", "G", "T", "P")
@@ -407,10 +709,6 @@ def run_training(cfg: SemanticConfig) -> None:
         finally:
             recording_time_ns_acc += perf_counter_ns() - recording_start_ns
 
-    with startup_profiler.phase("save_training_repro_bundle"):
-        train_repro_bundle._save_training_repro_bundle(
-            cfg, log_dir, resolved_seed=execution_context.resolved_seed
-        )
     initialization = cfg.trainer.get("initialization")
     resume_path = (
         str(initialization["checkpoint"])
@@ -451,6 +749,18 @@ def run_training(cfg: SemanticConfig) -> None:
                 env,
                 control_spec=scale_control_spec,
             )
+        with startup_profiler.phase("save_training_repro_bundle"):
+            realized_contract = getattr(
+                runtime_spec.env_raw, "musclenn_resume_realized_contract", None
+            )
+            train_repro_bundle._save_training_repro_bundle(
+                cfg,
+                log_dir,
+                resolved_seed=execution_context.resolved_seed,
+                musclenn_policy_contract=realized_contract()
+                if callable(realized_contract)
+                else None,
+            )
     except BaseException:
         _close_training_resources(
             checkpoint_manager=None,
@@ -463,6 +773,7 @@ def run_training(cfg: SemanticConfig) -> None:
         )
         raise
     env_raw_for_agent = runtime_spec.env_raw
+    realized_env_cfg = getattr(env_raw_for_agent, "cfg", env_cfg)
     action_mode = runtime_spec.action_mode
     training_stage = _resolve_training_stage(
         cfg=cfg,
@@ -473,11 +784,12 @@ def run_training(cfg: SemanticConfig) -> None:
         _validate_musclenn_only_resume_env_semantics(
             cfg=runtime_cfg,
             resume_path=resume_path,
+            env=env_raw_for_agent,
         )
     policy_action_scale_snapshot = scale_control_spec.policy_action_scale_snapshot
     squash_actions = runtime_spec.squash_actions
     clamp_mean = runtime_spec.clamp_mean
-    env_action_dim = int(env_cfg.action_space)
+    env_action_dim = int(realized_env_cfg.action_space)
     agent_action_dim = env_action_dim
     rollouts = int(cfg.agent.rollouts)
     timesteps = int(orchestration.schedule.max_iterations) * rollouts
@@ -710,7 +1022,7 @@ def run_training(cfg: SemanticConfig) -> None:
     with startup_profiler.phase("agent_from_cfg"):
         agent_obs_dim, asymmetric_kwargs = resolve_agent_observation_dims(
             env_raw_for_agent,
-            fallback_observation_space=env_cfg.observation_space,
+            fallback_observation_space=realized_env_cfg.observation_space,
         )
         agent_extra_kwargs = dict(asymmetric_kwargs)
         agent_extra_kwargs.update(
@@ -925,22 +1237,27 @@ def run_training(cfg: SemanticConfig) -> None:
             time_limit_bootstrap=time_limit_bootstrap,
             train_full_video_enabled=train_full_video_recorder is not None,
             train_full_video_prepare_step=(
-                lambda step: _measure_recording_call(
-                    train_full_video_recorder.prepare_step,
-                    step,
+                (
+                    lambda step: _measure_recording_call(
+                        train_full_video_recorder.prepare_step,
+                        step,
+                    )
                 )
                 if train_full_video_recorder is not None
                 else None
             ),
             train_full_video_capture_step=(
-                lambda step: _measure_recording_call(
-                    train_full_video_recorder.capture_step,
-                    step,
+                (
+                    lambda step: _measure_recording_call(
+                        train_full_video_recorder.capture_step,
+                        step,
+                    )
                 )
                 if train_full_video_recorder is not None
                 else None
             ),
         )
+        async_episode_totals = _AsyncEpisodeTotalsReader(device)
         episode_means = _RollingEpisodeMean(_DEFAULT_EPISODE_AVERAGE_WINDOW)
     _LOGGER.info(
         "Episode metrics use rolling mean over the last %d finished episodes.",
@@ -1061,6 +1378,8 @@ def run_training(cfg: SemanticConfig) -> None:
     training_start_recording_time_ns = recording_time_ns_acc
     training_start_runtime_setup_time_ns = runtime_setup_time_ns(agent)
     training_fps_window = _TrainingFpsWindow(_DEFAULT_TRAINING_FPS_WINDOW)
+    prelaunched_next_rollout = False
+    update_in_progress = False
     try:
         last_losses: dict[str, float] | None = None
         update_count = 0
@@ -1232,7 +1551,14 @@ def run_training(cfg: SemanticConfig) -> None:
                 )
 
                 # -- Execute rollout ------------------------------------------
-                rollout_runtime.collect()
+                if prelaunched_next_rollout:
+                    torch.cuda.current_stream(device).wait_stream(
+                        rollout_runtime.torch_stream
+                    )
+                    prelaunched_next_rollout = False
+                else:
+                    async_episode_totals.wait_for_zero_before_rollout(rollout_runtime)
+                    rollout_runtime.collect()
                 if train_full_video_recorder is not None:
                     with torch.cuda.nvtx.range("train_full_video_training_boundary"):
                         if device.type == "cuda":
@@ -1266,6 +1592,14 @@ def run_training(cfg: SemanticConfig) -> None:
                 best_checkpoint_flush_due = (
                     best_checkpoint_interval_rollouts > 0
                     and (rollout_idx + 1) % best_checkpoint_interval_rollouts == 0
+                )
+                logging_due = (
+                    write_interval_rollouts > 0
+                    and (rollout_idx + 1) % write_interval_rollouts == 0
+                )
+                train_video_due = (
+                    train_video_recorder is not None
+                    and train_video_recorder.should_record(iteration_index)
                 )
 
                 if episode_threshold_enabled:
@@ -1402,6 +1736,62 @@ def run_training(cfg: SemanticConfig) -> None:
                         break
 
                 # -- PPO update -----------------------------------------------
+                update_in_progress = True
+                if (
+                    metrics_sync_due
+                    and not episode_threshold_enabled
+                    and not eval_plan.enabled
+                    and not objective_state.enabled
+                ):
+                    async_episode_totals.begin(rollout_runtime)
+                (
+                    can_prelaunch,
+                    prelaunch_adaptive_torque_scale,
+                ) = _can_prelaunch_next_rollout_during_update(
+                    training_stage=training_stage,
+                    agent_algorithm=agent_spec.algorithm,
+                    agent=agent,
+                    env_raw_for_agent=env_raw_for_agent,
+                    rollout_runtime=rollout_runtime,
+                    eval_controller=eval_controller,
+                    checkpoint_controller=checkpoint_controller,
+                    best_checkpoint_flush_due=best_checkpoint_flush_due,
+                    metrics_sync_due=metrics_sync_due,
+                    logging_due=logging_due,
+                    iteration_index=iteration_index,
+                    total_rollouts=total_rollouts,
+                    device=device,
+                    next_rollout_idx=rollout_idx + 1,
+                    train_full_video_recorder=train_full_video_recorder,
+                    episode_threshold_enabled=episode_threshold_enabled,
+                    objective_state=objective_state,
+                    objective_warmup_rollouts=objective_warmup_rollouts,
+                    checkpoint_due=checkpoint_due,
+                    clip_failure_benchmark_due=clip_failure_benchmark_due,
+                    train_video_due=train_video_due,
+                )
+                rollout_elapsed_ns = 0
+                adaptive_torque_scale_ran_in_callback = False
+
+                def prelaunch_after_update_graph() -> None:
+                    nonlocal prelaunched_next_rollout, rollout_elapsed_ns
+                    nonlocal adaptive_torque_scale_ran_in_callback
+                    rollout_elapsed_ns = rollout_runtime.consume_rollout_timing_ns()
+                    adaptive_torque_scale_ran_in_callback = (
+                        prelaunch_adaptive_torque_scale
+                    )
+                    prelaunched_next_rollout = True
+                    _queue_next_rollout_after_update_launch(
+                        training_stage=training_stage,
+                        agent=agent,
+                        env_raw_for_agent=env_raw_for_agent,
+                        rollout_runtime=rollout_runtime,
+                        obs_buffer=buf.obs,
+                        rollouts=rollouts,
+                        async_episode_totals=async_episode_totals,
+                        update_adaptive_torque_scale=prelaunch_adaptive_torque_scale,
+                    )
+
                 with torch.cuda.nvtx.range("ppo_update_host"):
                     last_losses, update_count, update_elapsed_ns = (
                         _run_training_update_cycle(
@@ -1412,9 +1802,17 @@ def run_training(cfg: SemanticConfig) -> None:
                             rollout_obs=buf.obs[:rollouts],
                             update_count=update_count,
                             checkpoint_controller=checkpoint_controller,
+                            on_update_graph_launched=prelaunch_after_update_graph
+                            if can_prelaunch
+                            else None,
+                            collect_adaptive_torque_scale_metrics=logging_due,
+                            skip_post_update_adaptive_torque_scale=(
+                                lambda: adaptive_torque_scale_ran_in_callback
+                            ),
                         )
                     )
-                    rollout_elapsed_ns = rollout_runtime.consume_rollout_timing_ns()
+                    if not prelaunched_next_rollout:
+                        rollout_elapsed_ns = rollout_runtime.consume_rollout_timing_ns()
                     physics_time_ns_acc += rollout_elapsed_ns
                     if (
                         rollout_runtime.env_step_timing_enabled
@@ -1434,8 +1832,10 @@ def run_training(cfg: SemanticConfig) -> None:
                         device=device,
                     )
                     # Carry over next obs for the next rollout
-                    with torch.cuda.nvtx.range("copy_obs"):
-                        buf.obs[0].copy_(buf.obs[rollouts])
+                    if not prelaunched_next_rollout:
+                        with torch.cuda.nvtx.range("copy_obs"):
+                            buf.obs[0].copy_(buf.obs[rollouts])
+                update_in_progress = False
 
                 benchmark_checkpoint_time_ns = checkpoint_controller.time_ns_acc
                 benchmark_runtime_setup_time_ns = runtime_setup_time_ns(agent)
@@ -1582,11 +1982,12 @@ def run_training(cfg: SemanticConfig) -> None:
                     train_console.update(_build_console_state(iteration_index))
                     break
 
+                capture_best_candidate_ran = eval_outcome.capture_best_candidate
                 if not episode_threshold_enabled and metrics_sync_due:
                     capture_best_candidate = False
                     with torch.cuda.nvtx.range("sync_episode_metrics"):
                         count, reward_total, timestep_total = (
-                            rollout_runtime.consume_episode_totals()
+                            async_episode_totals.consume(rollout_runtime)
                         )
                     train_logging._log_optional_done_reason_stats(
                         metrics_logger, env_raw, iteration_index
@@ -1614,6 +2015,7 @@ def run_training(cfg: SemanticConfig) -> None:
                                 capture_best_candidate = True
 
                     if capture_best_candidate:
+                        capture_best_candidate_ran = True
                         with torch.cuda.nvtx.range("capture_best_agent"):
                             checkpoint_controller.capture_best_candidate()
                         train_console.event(
@@ -1631,17 +2033,18 @@ def run_training(cfg: SemanticConfig) -> None:
                             ),
                         )
 
+                flush_best_ran = False
                 if checkpoint_controller.best_pending and (
                     objective_state.threshold_reached or best_checkpoint_flush_due
                 ):
                     with torch.cuda.nvtx.range("save_best_agent"):
                         checkpoint_controller.flush_best_if_pending()
+                    flush_best_ran = True
 
                 # -- Logging & checkpointing (per rollout) --------------------
-                if (
-                    write_interval_rollouts > 0
-                    and (rollout_idx + 1) % write_interval_rollouts == 0
-                ):
+                step_scalars: dict[str, float] | None = None
+                frame_scalars: dict[str, float] | None = None
+                if logging_due:
                     with torch.cuda.nvtx.range("logging"):
                         active_train_seconds = _current_active_train_seconds()
                         step_scalars, frame_scalars = build_training_iteration_scalars(
@@ -1680,17 +2083,42 @@ def run_training(cfg: SemanticConfig) -> None:
                         step_scalars["diagnostics/eager_fallbacks"] = float(
                             len(fallback_stages)
                         )
-                        with torch.cuda.nvtx.range("add_scalars"):
-                            metrics_logger.log_scalars(
-                                step_scalars,
-                                iteration_index,
-                                axis="iteration",
-                            )
-                            metrics_logger.log_scalars(
-                                frame_scalars,
-                                frames,
-                                axis="frame",
-                            )
+
+                if not prelaunched_next_rollout and _can_prelaunch_next_rollout(
+                    device=device,
+                    next_rollout_idx=rollout_idx + 1,
+                    total_rollouts=total_rollouts,
+                    rollout_runtime=rollout_runtime,
+                    train_full_video_recorder=train_full_video_recorder,
+                    episode_threshold_enabled=episode_threshold_enabled,
+                    objective_state=objective_state,
+                    objective_warmup_rollouts=objective_warmup_rollouts,
+                    checkpoint_due=checkpoint_due,
+                    clip_failure_benchmark_due=clip_failure_benchmark_due,
+                    train_video_due=train_video_due,
+                    capture_best_candidate_ran=capture_best_candidate_ran,
+                    flush_best_ran=flush_best_ran,
+                ):
+                    # Overlap next iteration's fused rollout GPU execution with
+                    # host-side scalar serialization and console rendering.
+                    async_episode_totals.wait_for_zero_before_rollout(rollout_runtime)
+                    prelaunched_next_rollout = True
+                    rollout_runtime.collect()
+
+                if logging_due:
+                    assert step_scalars is not None
+                    assert frame_scalars is not None
+                    with torch.cuda.nvtx.range("add_scalars"):
+                        metrics_logger.log_scalars(
+                            step_scalars,
+                            iteration_index,
+                            axis="iteration",
+                        )
+                        metrics_logger.log_scalars(
+                            frame_scalars,
+                            frames,
+                            axis="frame",
+                        )
 
                 if checkpoint_due:
                     with torch.cuda.nvtx.range("save_checkpoint"):
@@ -1742,10 +2170,8 @@ def run_training(cfg: SemanticConfig) -> None:
                             ),
                         )
 
-                if (
-                    train_video_recorder is not None
-                    and train_video_recorder.should_record(iteration_index)
-                ):
+                if train_video_due:
+                    assert train_video_recorder is not None
                     checkpoint_controller.wait_for_update_boundary()
                     recording_start_ns = perf_counter_ns()
                     try:
@@ -1788,8 +2214,8 @@ def run_training(cfg: SemanticConfig) -> None:
             )
         if not episode_threshold_enabled:
             with torch.cuda.nvtx.range("sync_episode_metrics"):
-                count, reward_total, timestep_total = (
-                    rollout_runtime.consume_episode_totals()
+                count, reward_total, timestep_total = async_episode_totals.consume(
+                    rollout_runtime
                 )
             train_logging._log_optional_done_reason_stats(
                 metrics_logger, env_raw, final_iteration_index
@@ -2079,7 +2505,12 @@ def run_training(cfg: SemanticConfig) -> None:
             completion_iteration=interrupted_iteration_index,
             checkpoint_time_ns_acc=checkpoint_controller.time_ns_acc,
         )
-        if interrupted_iteration_index > 0 and not checkpoint_disabled:
+        if (
+            interrupted_iteration_index > 0
+            and not checkpoint_disabled
+            and not prelaunched_next_rollout
+            and not update_in_progress
+        ):
             interrupted_agent_path = (
                 checkpoints_dir
                 / f"agent_interrupted_iter_{interrupted_iteration_index}.pt"
@@ -2102,6 +2533,9 @@ def run_training(cfg: SemanticConfig) -> None:
         active_error = sys.exception()
         timing_drain_error: Exception | None = None
         try:
+            async_episode_totals.synchronize()
+            if prelaunched_next_rollout and rollout_runtime.torch_stream is not None:
+                rollout_runtime.torch_stream.synchronize()
             checkpoint_controller.drain_timing()
         except Exception as exc:
             timing_drain_error = exc

@@ -603,6 +603,22 @@ def _lower_ppo(
                     "actor/critic models with normalization=none"
                 )
         network_kwargs["parameter_initialization"] = parameter_initialization
+    if agent.get("activation_bounds") is not None:
+        block = _mapping(agent["activation_bounds"], "agent.activation_bounds")
+        tolerance = _sequence(
+            block["tolerance_bounds"], "agent.activation_bounds.tolerance_bounds"
+        )
+        if len(tolerance) != 2:
+            raise ValueError(
+                "agent.activation_bounds.tolerance_bounds must contain two values"
+            )
+        network_kwargs["activation_bound_loss_weight"] = _float(
+            block["weight"], "agent.activation_bounds.weight"
+        )
+        network_kwargs["activation_bound_tolerance"] = tuple(
+            _float(value, "agent.activation_bounds.tolerance_bounds")
+            for value in tolerance
+        )
     if "activation_regularization" in agent:
         block = _mapping(
             agent["activation_regularization"], "agent.activation_regularization"
@@ -651,9 +667,6 @@ def _lower_ppo(
 
 def lower_agent_build_spec(config: object) -> AgentBuildSpec:
     """Lower a closed production PPO configuration without runtime allocation."""
-    from instantmimic.rl.models.musubi_actor_critic import reject_unavailable_selectors
-
-    reject_unavailable_selectors(config)
     models = _closed(
         _root(config, "models"),
         path="models",

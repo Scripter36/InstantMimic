@@ -95,11 +95,16 @@ def _record_calls(agent: PPOAgent) -> list[object]:
     return calls
 
 
-def test_warmup_matches_the_rollout_and_bootstrap_signatures() -> None:
+@pytest.mark.parametrize("critic_only", [False, True])
+def test_warmup_matches_the_rollout_and_bootstrap_signatures(critic_only) -> None:
     agent = _agent()
     agent._warmup_compiled_act_into = True
     calls = _record_calls(agent)
 
+    def record_bootstrap(*args: Any) -> None:
+        calls.append(_call_signature(args, {}))
+
+    agent._critic_values_into_fn = record_bootstrap if critic_only else None
     agent._warmup_compiled_act_into_signatures()
     warmup_calls = list(calls)
     assert len(warmup_calls) == 2

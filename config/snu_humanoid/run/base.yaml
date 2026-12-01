@@ -5,6 +5,7 @@ schema_version: 1
 seed: -1
 task: SNU-Run-v0
 env:
+  schema_version: 2
   use_cuda_graph: true
   use_parallelized_kernel_launch: true
   use_optimized_kernel: true
@@ -42,11 +43,10 @@ env:
   dof_vel_scale: 0.1
   death_cost: -1.0
   termination_height: 0.8
-  angular_velocity_scale: 0.25
   log_dir: ''
   observations:
-    previous_action: action
-    applied_torque: false
+    angular_velocity_scale: 0.25
+
 trainer:
   max_iterations: 1000
 experiment:

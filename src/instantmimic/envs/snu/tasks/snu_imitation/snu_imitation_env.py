@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import asdict
 from typing import Any
 
 import torch
 import warp as wp
 
+from instantmimic.envs.config_access import get_value
+from instantmimic.envs.config_schema import EnvConfigSchema
 from instantmimic.envs.controls.fast_muscle.config_models import ActionSettings
 from instantmimic.envs.direct_rl_env import DirectRLEnv
+from instantmimic.envs.dof_roles import DofRolesDeclaration
 from instantmimic.envs.eval_metrics import EvalEpisodeSpec, EvalResultMetricSpec
 from instantmimic.envs.snu.tasks.snu_imitation import (
     action_runtime,
@@ -28,7 +32,9 @@ from instantmimic.envs.snu.tasks.snu_imitation.adaptive_sampling import (
 )
 from instantmimic.utils.startup_profiler import StartupProfiler, startup_nvtx_range
 
+from .control_resolver import make_default_control_cfg
 from .motion_settings import MotionSettings, NanDebugSettings
+from .observation_config import FAMILY, resolve_writer_options
 from .snu_imitation_env_cfg import SNUImitationEnvCfg
 
 __all__ = [
@@ -37,6 +43,13 @@ __all__ = [
 
 
 class SNUImitationEnv(DirectRLEnv):
+    env_config_schema = EnvConfigSchema(FAMILY, 2)
+
+    def _resolve_writer_options(self, cfg):
+        return resolve_writer_options(
+            cfg, self.env_config_schema.family, get_value(cfg, "observations", {})
+        )
+
     # Rewards, dones, observations and reset hooks read body and joint state
     # only, never contacts or constraint rows.
     boundary_reads_constraints = False
@@ -60,6 +73,55 @@ class SNUImitationEnv(DirectRLEnv):
         return build_deployable_obs_spec(
             observation_layout=self._observation_layout, obs_main_dim=self._obs_main_dim
         )
+
+    def musclenn_resume_contract(self, cfg) -> dict:
+        """Resolve policy-visible MASS settings with the environment's writer."""
+        self.env_config_schema.validate(cfg)
+        action = ActionSettings.from_env_cfg(cfg)
+        if action.type != "mass":
+            return {"action.type": action.type}
+
+        core, fast = self._resolve_writer_options(cfg)
+        control = make_default_control_cfg(cfg, observations=fast).settings
+        reward = reward_runtime.resolve_reward_settings(cfg)
+        observations = observation_runtime.resolve_observation_settings(
+            core,
+            joint_pose_reward_mode=reward.joint_pose_mode,
+            joint_velocity_reward_mode=reward.joint_velocity_mode,
+        )
+        return {
+            "action.type": action.type,
+            "action.space": action.space,
+            "action.policy_output.type": action.policy_output.type,
+            "action.policy_output.scale": action.policy_output.scale,
+            "action.policy_output.reference": getattr(
+                action.policy_output, "reference", None
+            ),
+            "action.bounds": control.effective.bounds,
+            "dof_roles": DofRolesDeclaration.from_cfg(cfg),
+            "observations": observations,
+            "observations.fast_muscle": control.observations,
+        }
+
+    def musclenn_resume_realized_contract(self) -> dict | None:
+        if self.action_settings.type != "mass":
+            return None
+        controller = self.fast_muscle
+        return {
+            "action_width": controller.policy_action_dim,
+            "action_dofs": controller.character_torque_indices,
+            "main": asdict(self._observation_layout),
+            "policy_width": int(self._obs_buf.shape[-1]),
+            "body_order": self.observation_body_idx_tuple,
+            "future_body_order": (
+                self.future_pose_body_idx_tuple
+                if self._observation_layout.future_obs_dim
+                else ()
+            ),
+            "previous_action_width": controller.prev_action_obs_dim,
+            "applied_torque_width": controller.applied_torque_obs_dim,
+            "muscle_geometry_width": controller.muscle_geometry_observation_dim,
+        }
 
     def configure_observation_runtime_buffers(
         self,
@@ -390,6 +452,10 @@ class SNUImitationEnv(DirectRLEnv):
         clone_shared_motion_reference: bool = False,
         **kwargs,
     ):
+        self.env_config_schema.validate(cfg)
+        self._core_observation_options, fast_observations = (
+            self._resolve_writer_options(cfg)
+        )
         self.reward_runtime_state = None
         self.adaptive_sampling_state = None
         self.initial_state_runtime_state = None
@@ -408,11 +474,7 @@ class SNUImitationEnv(DirectRLEnv):
         self.motion_settings = self._resolve_motion_settings(cfg)
         self.nan_debug_settings = NanDebugSettings.from_env_cfg(cfg)
         if getattr(cfg, "control", None) is None:
-            from instantmimic.envs.snu.tasks.snu_imitation.control_resolver import (
-                make_default_control_cfg,
-            )
-
-            control_cfg = make_default_control_cfg(cfg)
+            control_cfg = make_default_control_cfg(cfg, observations=fast_observations)
             self._control_pipeline = control_cfg.build_control_pipeline()
         startup_profiler = StartupProfiler(
             range_factory=lambda name: startup_nvtx_range(f"snu_env:{name}")
@@ -447,7 +509,7 @@ class SNUImitationEnv(DirectRLEnv):
             )
             self.observation_settings = (
                 observation_runtime.resolve_observation_settings(
-                    self.cfg,
+                    self._core_observation_options,
                     joint_pose_reward_mode=self.reward_settings.joint_pose_mode,
                     joint_velocity_reward_mode=self.reward_settings.joint_velocity_mode,
                 )

@@ -219,7 +219,7 @@ def test_reset_observation_clears_previous_action(
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("WARP_CACHE_PATH", str(tmp_path / "warp-cache"))
-    cfg = AntEnvCfg()
+    cfg = AntEnvCfg(observations={"angular_velocity_scale": 0.25})
     cfg.scene.num_envs = 1
     cfg.use_cuda_graph = False
     cfg.use_parallelized_kernel_launch = False
@@ -262,7 +262,7 @@ def test_reset_observation_clears_previous_action(
         ordered_observation = env._get_observations()["policy"]
         torch.testing.assert_close(
             ordered_observation[:, 4:7],
-            body_angular_velocity * float(cfg.angular_velocity_scale),
+            body_angular_velocity * float(cfg.observations["angular_velocity_scale"]),
         )
         torch.testing.assert_close(ordered_observation[:, 12:20], expected_scaled_qpos)
         torch.testing.assert_close(ordered_observation[:, 20:28], source_qvel * 0.2)

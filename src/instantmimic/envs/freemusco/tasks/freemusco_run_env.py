@@ -11,6 +11,7 @@ import warp as wp
 from instantmimic.envs.common import warp_to_torch
 from instantmimic.envs.config_access import get_block, get_value
 from instantmimic.envs.config_access import get_value as _cfg_get
+from instantmimic.envs.config_schema import EnvConfigSchema
 from instantmimic.envs.controls.fast_muscle.bindings import (
     FastMuscleExecutionBindings,
 )
@@ -63,6 +64,7 @@ from .freemusco_run.runtime import (
 )
 from .freemusco_run_env_cfg import FreemuscoRunEnvCfg
 from .profile import FreemuscoRunLayout, FreemuscoRunProfile
+from .run_observation_config import FAMILY, parse_observations
 
 _LOGGER = logging.getLogger(__name__)
 POSE_REG_MODE_JOINT_QPOS = 0
@@ -78,6 +80,7 @@ FREEMUSCO_RUN_ACTION_MODES = {
     MUJOCO_ACTIVATION_MODE,
     "activation",
     "torque",
+    "musubi",
 }
 
 
@@ -98,6 +101,7 @@ def _validate_action_mode(action_mode: str) -> str:
 
 
 class FreemuscoRunEnv(FastMuscleEnvMixin, DirectRLEnv):
+    env_config_schema = EnvConfigSchema(FAMILY, 2)
     cfg: FreemuscoRunEnvCfg
 
     def _init_reset_behavior(self) -> None:
@@ -164,12 +168,10 @@ class FreemuscoRunEnv(FastMuscleEnvMixin, DirectRLEnv):
         )
 
     def _init_observation_behavior(self) -> None:
-        self._include_target_forward_velocity_obs = bool(
-            _cfg_get(self.cfg, "observation_include_target_forward_velocity", True)
+        self._include_target_forward_velocity_obs = (
+            self._run_observations.target_forward_velocity
         )
-        self._include_velocity_error_obs = bool(
-            _cfg_get(self.cfg, "observation_include_velocity_error", True)
-        )
+        self._include_velocity_error_obs = self._run_observations.velocity_error
 
         if self._profile.forward_velocity_source == "qvel_root_x":
             self._forward_velocity_source_int = FORWARD_VELOCITY_SOURCE_QVEL_ROOT_X
@@ -209,15 +211,21 @@ class FreemuscoRunEnv(FastMuscleEnvMixin, DirectRLEnv):
         render_mode: str | None = None,
         **kwargs,
     ) -> None:
+        self.env_config_schema.validate(cfg)
         action = ActionSettings.from_env_cfg(cfg)
         self._action_mode = _validate_action_mode(action.type)
         set_runtime_action_space(cfg, action.space)
         self._uses_fast_muscle = self._action_mode != MUJOCO_ACTIVATION_MODE
+        self._run_observations, observation_block = parse_observations(
+            cfg, fast=self._uses_fast_muscle
+        )
         self._fast_muscle_settings = (
             FastMuscleControlSettings.from_validated(
                 action=action,
                 muscle=MuscleSettings.from_env_cfg(cfg),
-                observations=FastMuscleObservationSettings.from_env_cfg(cfg),
+                observations=FastMuscleObservationSettings.from_observations(
+                    observation_block, family=FAMILY
+                ),
                 visualization=ActivationVisualizationSettings.from_env_cfg(cfg),
                 character_render_mode=resolve_character_render_mode(cfg),
             )
@@ -226,7 +234,9 @@ class FreemuscoRunEnv(FastMuscleEnvMixin, DirectRLEnv):
         )
         self._run_runtime = FreemuscoRunRuntime()
         super().__init__(cfg, render_mode=render_mode, **kwargs)
-        self._profile = FreemuscoRunProfile.from_cfg(cfg)
+        self._profile = FreemuscoRunProfile.from_cfg(
+            cfg, qpos_observation_skip=self._run_observations.qpos_skip
+        )
         FreemuscoRunEnv._init_reset_behavior(self)
         FreemuscoRunEnv._init_target_forward_velocity_behavior(self)
         FreemuscoRunEnv._init_observation_behavior(self)
@@ -289,11 +299,9 @@ class FreemuscoRunEnv(FastMuscleEnvMixin, DirectRLEnv):
             device=self.device,
             dtype=torch.float32,
         )
-        self._include_muscle_observation_blocks = bool(
-            _cfg_get(self.cfg, "include_muscle_observation_blocks", True)
-        )
-        self._include_heading_frame_body_state_obs = bool(
-            _cfg_get(self.cfg, "include_heading_frame_body_state_obs", False)
+        self._include_muscle_observation_blocks = self._run_observations.muscle_state
+        self._include_heading_frame_body_state_obs = (
+            self._run_observations.heading_body_state
         )
 
         muscle_count = int(self.fast_muscle.muscle_count)

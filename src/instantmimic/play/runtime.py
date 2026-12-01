@@ -75,7 +75,7 @@ from instantmimic.play.stepper import (
     _playback_nvtx_range,
     _PlaybackTrackingMetricsGraphRunner,
     _PlaybackVideoStepGraphRunner,
-    _policy_sample_into,
+    _policy_sample_eager_into,
     _resolve_play_done_policy,
     _resolve_play_time_limit_policy,
     _resolve_play_use_cuda_graph,
@@ -107,6 +107,7 @@ from instantmimic.rl.eager_fallback import EagerFallbackPolicy
 from instantmimic.rl.runtime import (
     agent_observation_output_views,
     copy_agent_observation_into,
+    prepare_musubi_playback_payload,
     set_seed,
 )
 from instantmimic.utils.experiment_logging import resolve_hydra_config_name
@@ -730,6 +731,12 @@ def _resolve_playback_semantic_config(
             OmegaConf.create(values),
             OmegaConf.from_dotlist(overrides),
         )
+        authored_version = values["env"].get("schema_version", 1)
+        merged_version = merged.env.get("schema_version", 1)
+        if type(merged_version) is not int or merged_version != authored_version:
+            raise ValueError(
+                "Playback overrides cannot change the artifact's env.schema_version."
+            )
         resolved = OmegaConf.to_container(merged, resolve=True)
         if not isinstance(resolved, dict):
             raise TypeError("resolved playback configuration must be a mapping")
@@ -878,6 +885,8 @@ def _play_checkpoint(
     obs_policy = torch.empty(num_envs, obs_width, device=device, dtype=torch.float32)
     copy_agent_observation_into(agent=agent, observations=obs, destination=obs_policy)
     agent_actions = torch.empty(num_envs, agent_action_dim, device=device)
+    sample_log_probs = torch.empty(num_envs, 1, device=device, dtype=torch.float32)
+    sample_values = torch.empty_like(sample_log_probs)
     env_actions = agent_actions
     next_obs_policy = torch.empty_like(obs_policy)
     next_observation_views = agent_observation_output_views(
@@ -1263,7 +1272,14 @@ def _play_checkpoint(
                 enabled=playback_nvtx_enabled,
             ):
                 if stochastic_play:
-                    _policy_sample_into(agent, obs_policy, agent_actions)
+                    _policy_sample_eager_into(
+                        agent,
+                        env_raw,
+                        obs_policy,
+                        agent_actions,
+                        sample_log_probs,
+                        sample_values,
+                    )
                 else:
                     if use_execution_mean:
                         compiled_execution_mean = compiled_playback_policy.get(
@@ -1283,6 +1299,9 @@ def _play_checkpoint(
                             compiled_mean(obs_policy, agent_actions)
                         else:
                             policy_mean_into(agent, obs_policy, agent_actions)
+                    prepare_musubi_playback_payload(
+                        agent, env_raw, obs_policy, agent_actions
+                    )
             with _playback_nvtx_range(
                 "playback_env_step",
                 enabled=playback_nvtx_enabled,

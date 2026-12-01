@@ -25,18 +25,27 @@ from instantmimic.muscle.runtime_specs import MuscleLayerRuntimeSpec
 from instantmimic.rl.optimizers import build_optimizer
 from instantmimic.utils.network_precision import network_matmul_precision
 from instantmimic.utils.startup_profiler import startup_nvtx_wrapped
-from instantmimic.utils.torch_warp_capture import warp_stream_from_torch
+from instantmimic.utils.torch_warp_capture import (
+    capture_warp_graph,
+    warp_stream_from_torch,
+)
 
 from .bindings import FastMuscleSimulationBindings
 from .config_models import (
     MassActionSettings,
     MassPosePolicyOutputSettings,
     MuscleNNSettings,
+    MusubiActionSettings,
 )
 from .muscle_nn import (
     RAW_ZERO_IS_REST_OUTPUT_ACTIVATIONS,
     MassMuscleNN,
     MuscleNNInputNormalizer,
+)
+from .quantile_cuda import (
+    finalize_adaptive_torque_scale_cuda,
+    nanquantile_dim0_cuda,
+    prepare_torque_bounds_cuda,
 )
 from .stable_pd_controller import StablePDController
 
@@ -891,7 +900,7 @@ class FastMuscleTrainingMixin:
             action_mode == "mass"
             and not bool(getattr(self, "_uses_mass_pose_coordinator", False))
         )
-        if action_mode != "torque" and not mass_torque_output:
+        if action_mode not in {"torque", "musubi"} and not mass_torque_output:
             return False
         release_transient_helper = action_mode == "torque"
 
@@ -983,7 +992,15 @@ class FastMuscleTrainingMixin:
             )
             return finish(False)
 
-        target_active = torch.clamp(target_active, min=1.0e-3)
+        if action_mode == "musubi":
+            action = self.settings.action
+            assert isinstance(action, MusubiActionSettings)
+            adaptive = action.adaptive_scale
+            target_active = (target_active * adaptive.margin).clamp_min(
+                adaptive.min_scale
+            )
+        else:
+            target_active = target_active.clamp_min(1.0e-3)
         if target_active.device.type == "cpu":
             target_scale = (
                 self._torque_action_scale.detach().cpu().to(dtype=target_active.dtype)
@@ -1039,7 +1056,9 @@ class FastMuscleTrainingMixin:
                 "format_version": 2,
                 "source": source_signature,
                 "metadata": metadata_signature,
-                "muscle_settings": self.settings.muscle.model_dump(mode="json"),
+                "muscle_settings": self.settings.muscle.model_dump(
+                    mode="json", exclude={"passive_force": {"actor"}}
+                ),
                 "length_range": list(self.settings.effective.length_range),
                 "action_mode": self._action_mode,
                 "include_passive_force_in_output": bool(include_passive),
@@ -1100,6 +1119,245 @@ class FastMuscleTrainingMixin:
         )
         _controller_type()._refresh_musclenn_sparse_scale(self)
         _controller_type().sync_policy_action_scales(self, agent)
+
+    def _initialize_adaptive_torque_scale_state(self) -> None:
+        action = self.settings.action
+        assert isinstance(action, MusubiActionSettings)
+        self._adaptive_torque_scale_ema_log = self._torque_action_scale.clamp_min(
+            action.adaptive_scale.min_scale
+        ).log()
+        self._adaptive_torque_scale_last_target = self._torque_action_scale.clone()
+        self._adaptive_torque_scale_schedule_step = 0
+        self._adaptive_torque_scale_update_count = 0
+        self._adaptive_torque_scale_update_graph = None
+        self._adaptive_torque_scale_graph_signature = None
+        self._adaptive_torque_scale_graph_result = None
+        self._adaptive_torque_scale_indices = self._torque_action_scale_active_indices()
+
+    def _run_adaptive_torque_scale_device_update(
+        self, rollout_obs: torch.Tensor
+    ) -> tuple[int, torch.Tensor]:
+        helper = self._muscle_dynamics_helper
+        assert helper is not None
+        action = self.settings.action
+        assert isinstance(action, MusubiActionSettings)
+        cfg = action.adaptive_scale
+        context = rollout_obs.flatten(0, -2)[:, -helper.context_dim :]
+        count = min(context.shape[0], cfg.sample_count)
+        if count < context.shape[0]:
+            indices = (
+                torch.linspace(
+                    0,
+                    context.shape[0] - 1,
+                    steps=count,
+                    device=context.device,
+                    dtype=torch.float32,
+                )
+                .round()
+                .long()
+            )
+            context = context.index_select(0, indices)
+        active = self._adaptive_torque_scale_indices
+        magnitudes = torch.empty(
+            (count, active.numel()), device=context.device, dtype=torch.float32
+        )
+        if context.is_cuda:
+            row_valid = torch.empty(count, device=context.device, dtype=torch.int32)
+            unused_valid_mask = torch.empty(0, device=context.device, dtype=torch.bool)
+            for start in range(0, count, cfg.batch_size):
+                batch = slice(start, min(start + cfg.batch_size, count))
+                lower, upper = helper.compute_activation_torque_bounds(context[batch])
+                prepare_torque_bounds_cuda(
+                    lower=lower,
+                    upper=upper,
+                    endpoint_valid=unused_valid_mask,
+                    has_endpoint_valid=False,
+                    bound_mag=magnitudes[batch],
+                    row_valid=row_valid[batch],
+                )
+            selected = nanquantile_dim0_cuda(magnitudes, cfg.percentile / 100.0)
+            metrics = torch.empty(10, device=context.device)
+            finalize_adaptive_torque_scale_cuda(
+                selected=selected,
+                row_valid=row_valid,
+                active_idx=active,
+                margin=cfg.margin,
+                min_scale=cfg.min_scale,
+                ema_alpha=cfg.ema_alpha,
+                ratio_min=cfg.update_ratio[0],
+                ratio_max=cfg.update_ratio[1],
+                torque_scale=self._torque_action_scale,
+                torque_scale_inv=self._torque_action_scale_inv,
+                ema_log=self._adaptive_torque_scale_ema_log,
+                last_target=self._adaptive_torque_scale_last_target,
+                metrics_out=metrics,
+            )
+            return count, metrics
+
+        for start in range(0, count, cfg.batch_size):
+            batch = slice(start, min(start + cfg.batch_size, count))
+            lower, upper = helper.compute_activation_torque_bounds(context[batch])
+            magnitudes[batch].copy_((upper - lower) * 0.5)
+        finite_rows = magnitudes.isfinite().all(dim=1)
+        magnitudes.masked_fill_(~finite_rows[:, None], torch.nan)
+        selected = torch.nanquantile(magnitudes, cfg.percentile / 100.0, dim=0)
+        current = self._torque_action_scale.index_select(0, active)
+        selected_safe = torch.nan_to_num(selected, nan=0.0, posinf=0.0, neginf=0.0)
+        target = torch.where(
+            selected.isfinite(),
+            (selected_safe * cfg.margin).clamp_min(cfg.min_scale),
+            current,
+        )
+        previous_ema = self._adaptive_torque_scale_ema_log.index_select(0, active)
+        has_valid = finite_rows.any()
+        ema = torch.where(
+            has_valid,
+            (1.0 - cfg.ema_alpha) * previous_ema
+            + cfg.ema_alpha * target.clamp_min(cfg.min_scale).log(),
+            previous_ema,
+        )
+        current_safe = current.clamp_min(cfg.min_scale)
+        applied = torch.where(
+            has_valid,
+            (ema.exp() / current_safe).clamp(*cfg.update_ratio),
+            1.0,
+        )
+        updated = current * applied
+        self._adaptive_torque_scale_ema_log.index_copy_(0, active, ema)
+        self._adaptive_torque_scale_last_target.index_copy_(
+            0,
+            active,
+            torch.where(
+                has_valid,
+                target,
+                self._adaptive_torque_scale_last_target.index_select(0, active),
+            ),
+        )
+        self._torque_action_scale.index_copy_(0, active, updated)
+        self._torque_action_scale_inv.copy_(
+            self._torque_action_scale.clamp_min(1e-6).reciprocal()
+        )
+        target_ratio = target / current_safe
+        return count, torch.stack(
+            (
+                updated.mean(),
+                updated.min(),
+                updated.max(),
+                target_ratio.mean(),
+                target_ratio.max(),
+                applied.mean(),
+                applied.max(),
+                selected_safe.mean(),
+                has_valid.float(),
+                finite_rows.float().mean(),
+            )
+        )
+
+    def _run_adaptive_torque_scale_cuda_graph(
+        self, rollout_obs: torch.Tensor
+    ) -> tuple[int, torch.Tensor]:
+        signature = (rollout_obs.data_ptr(), rollout_obs.shape, rollout_obs.stride())
+        current = torch.cuda.current_stream(rollout_obs.device)
+        if self._adaptive_torque_scale_graph_signature != signature:
+            torch_stream = torch.cuda.Stream(device=rollout_obs.device)
+            warp_stream = warp_stream_from_torch(torch_stream)
+            mutable = (
+                self._torque_action_scale,
+                self._torque_action_scale_inv,
+                self._adaptive_torque_scale_ema_log,
+                self._adaptive_torque_scale_last_target,
+            )
+            torch_stream.wait_stream(current)
+            with torch.cuda.stream(torch_stream), wp.ScopedStream(warp_stream):
+                saved = tuple(value.clone() for value in mutable)
+                try:
+                    self._run_adaptive_torque_scale_device_update(rollout_obs)
+                finally:
+                    for value, prior in zip(mutable, saved, strict=True):
+                        value.copy_(prior)
+                torch_stream.synchronize()
+                with capture_warp_graph(stream=warp_stream) as capture:
+                    result = self._run_adaptive_torque_scale_device_update(rollout_obs)
+            self._adaptive_torque_scale_update_graph = capture.graph
+            self._adaptive_torque_scale_graph_result = result
+            self._adaptive_torque_scale_graph_signature = signature
+        wp.capture_launch(
+            self._adaptive_torque_scale_update_graph,
+            stream=warp_stream_from_torch(current),
+        )
+        return self._adaptive_torque_scale_graph_result
+
+    def has_adaptive_torque_scale_update_graph(self) -> bool:
+        return getattr(self, "_adaptive_torque_scale_update_graph", None) is not None
+
+    def _sync_policy_action_mean_scale(self, destination: torch.Tensor) -> None:
+        """Gather the active inverse scales into the policy's bound buffer.
+
+        The buffer is captured by the policy's act and update graphs, so it is
+        written in place, without a temporary, on the caller's stream.
+        """
+        torch.index_select(
+            self._torque_action_scale_inv,
+            0,
+            self._adaptive_torque_scale_indices,
+            out=destination,
+        )
+
+    def adaptive_torque_scale_enabled(self) -> bool:
+        action = self.settings.action
+        return (
+            isinstance(action, MusubiActionSettings) and action.adaptive_scale.enabled
+        )
+
+    @torch.no_grad()
+    def maybe_update_adaptive_torque_scale(
+        self, *, agent: Any, rollout_obs: torch.Tensor, collect_metrics: bool = True
+    ) -> dict[str, float] | None:
+        if not self.adaptive_torque_scale_enabled():
+            return None
+        action = self.settings.action
+        assert isinstance(action, MusubiActionSettings)
+        if rollout_obs.numel() == 0:
+            return None
+        cfg = action.adaptive_scale
+        self._adaptive_torque_scale_schedule_step += 1
+        step = self._adaptive_torque_scale_schedule_step - cfg.warmup_updates - 1
+        if step < 0 or step % cfg.update_interval:
+            return None
+        if rollout_obs.is_cuda:
+            count, metrics = self._run_adaptive_torque_scale_cuda_graph(rollout_obs)
+        else:
+            count, metrics = self._run_adaptive_torque_scale_device_update(rollout_obs)
+        if agent is not None:
+            self._sync_policy_action_mean_scale(agent.network.action_mean_scale)
+        if not collect_metrics:
+            self._adaptive_torque_scale_update_count += 1
+            return None
+        values = metrics.tolist()
+        if not values[8]:
+            return None
+        self._adaptive_torque_scale_update_count += 1
+        keys = (
+            "current_mean",
+            "current_min",
+            "current_max",
+            "target_to_current_ratio_mean",
+            "target_to_current_ratio_max",
+            "applied_ratio_mean",
+            "applied_ratio_max",
+            "percentile_mean",
+            "valid_bounds",
+            "valid_state_fraction",
+        )
+        result = {
+            f"adaptive_torque_scale_{key}": value
+            for key, value in zip(keys, values, strict=True)
+        }
+        result["adaptive_torque_scale_update_count"] = float(
+            self._adaptive_torque_scale_update_count
+        )
+        result["adaptive_torque_scale_sampled_state_count"] = float(count)
+        return result
 
     def _build_musclenn_raw_context(self) -> torch.Tensor:
         """Pack current geometry and velocity for the environment's muscle model."""

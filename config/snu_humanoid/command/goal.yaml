@@ -1,0 +1,33 @@
+# @package _global_
+# Downstream point-goal command training with a frozen SNU latent policy.
+defaults:
+  - base
+  - _self_
+
+env:
+  command_mode: point_goal
+  command_torso_height_weight: 0.05
+  target_speed_min: 0.5
+  target_speed_max: 3.5
+  velocity_heading_speed_sigma: 0.75
+  velocity_heading_heading_weight: 0.25
+  point_goal_distance_min: 1.0
+  point_goal_distance_max: 5.0
+  point_goal_world_radius_max:
+  point_goal_radius: 0.4
+  point_goal_marker_mesh_path: "data/render/command_goal.obj"
+  point_goal_marker_texture_path: null
+  point_goal_marker_rgba: [0.85, 0.20, 0.15, 1.0]
+  point_goal_marker_offset: [0.0, 0.0, 0.0]
+  point_goal_marker_scale: [1.0, 1.0, 1.0]
+  point_goal_progress_weight: 2.0
+  point_goal_facing_weight: 0.1
+  point_goal_bonus: 2.0
+  point_goal_stall_penalty_weight: 0.05
+  point_goal_min_progress_for_stall: 0.01
+
+trainer:
+  max_iterations: 1600
+
+experiment:
+  directory: snu_humanoid/command/goal

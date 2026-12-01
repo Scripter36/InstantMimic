@@ -3,9 +3,11 @@ defaults:
 - /freemusco/base
 - _self_
 env:
+  schema_version: 2
   motion_loop: true
   reward:
     alive: 0.05
+    velocity_seam_policy: fade
     tracking:
       type: joint
       pose:
@@ -24,7 +26,8 @@ env:
     combination:
       type: product
   loop_boundary_vel_extrapolate: false
-  loop_boundary_vel_from_first_frame: false
+  loop_boundary_vel_from_first_frame: true
+  motion_velocity_source: derive
   smooth_cycle: true
   imitation_reward_threshold: 0.01
   random_init: true
@@ -42,7 +45,7 @@ env:
   activation_visualization:
     enabled: true
   observations:
-    previous_action: null
+    previous_action: false
     applied_torque: false
 models:
   actor:

@@ -7,14 +7,20 @@ import os
 import torch
 import warp as wp
 
-from instantmimic.envs.controls.fast_muscle.buffer_ops import copy_2d_
+from instantmimic.envs.control_pipeline import ControlPayload
+from instantmimic.envs.controls.fast_muscle.buffer_ops import (
+    copy_2d_,
+    copy_action_observation_,
+    masked_zero_reset_,
+)
 from instantmimic.muscle.muscle_qfrc_projector import (
     write_generalized_force_actions_indexed_kernel,
     write_generalized_force_actions_kernel,
+    write_generalized_force_actions_overwrite_kernel,
 )
 from instantmimic.utils.network_precision import network_matmul_precision
 
-from .config_models import MassPosePolicyOutputSettings
+from .config_models import MassPosePolicyOutputSettings, MusubiActionSettings
 
 logger = logging.getLogger(__name__)
 
@@ -90,21 +96,152 @@ def _widen_character_mass_payload(
 
 
 class FastMuscleStepMixin:
-    def pre_physics_step(self, actions: torch.Tensor) -> None:
+    def _initialize_musubi_substep_replay_state(self) -> None:
+        self._musubi_substep_activation = torch.zeros(
+            (self.num_envs, self.muscle_count), device=self.device
+        )
+        self._musubi_substep_delta_action = torch.zeros_like(self.actions)
+        self._musubi_substep_actions = torch.empty_like(self.actions)
+        self._musubi_active_torque_indices = (
+            self._active_torque_indices.long() if self._has_masked_torque_dofs else None
+        )
+        self._musubi_pending_payload = False
+        self._musubi_replay_substep_index = self.control_interval_substeps
+
+    def set_payload(self, payload: ControlPayload) -> None:
+        if self.action_mode != "musubi" or payload.kind != "torque":
+            raise ValueError("Torque replay payloads require action.type=musubi")
+        tensors = (
+            ("activation", payload.activation, self._musubi_substep_activation),
+            ("delta_action", payload.delta_action, self._musubi_substep_delta_action),
+        )
+        for name, source, destination in tensors:
+            if not isinstance(source, torch.Tensor) or (
+                source.shape != destination.shape
+                or source.device != destination.device
+                or source.dtype != destination.dtype
+            ):
+                raise ValueError(
+                    f"MUSUBI replay {name} must match the controller buffer's "
+                    f"shape {tuple(destination.shape)}, device and dtype"
+                )
+            if not (source.is_cuda and torch.cuda.is_current_stream_capturing()):
+                if not bool(source.isfinite().all()):
+                    raise ValueError(f"MUSUBI replay {name} must be finite")
+        for _, source, destination in tensors:
+            copy_2d_(destination, source.detach())
+        self._musubi_pending_payload = True
+
+    def _apply_musubi_substep(self) -> None:
+        substep = self._musubi_replay_substep_index
+        if substep >= self.control_interval_substeps:
+            raise RuntimeError(
+                "MUSUBI requires a fresh torque replay payload for each step"
+            )
+        action = self.settings.action
+        assert isinstance(action, MusubiActionSettings)
+        activation = self._musubi_substep_activation
+        helper = self._muscle_dynamics_helper
+        assert helper is not None
+        include_env_passive = self._muscle_include_passive != 0.0
+        include_passive = include_env_passive or helper.include_passive_force_in_output
+        if (
+            substep == 0
+            and not action.bounds.env_clip
+            and not action.state_dependent_scale
+            and not include_env_passive
+        ):
+            self._write_direct_torque_actions()
+        elif (
+            action.bounds.env_clip
+            or action.state_dependent_scale
+            or not self._try_apply_activation_to_qfrc_native_tile(
+                activation,
+                include_active=1.0,
+                include_passive=float(include_passive),
+                residual_action=self._musubi_substep_delta_action,
+            )
+        ):
+            context = self._build_musclenn_raw_context()
+            mean = helper.torque_from_activation(
+                activation,
+                context,
+                include_passive_force=include_passive,
+                clamp_activation=action.activation.clamp_in_env,
+            )
+            idx = self._musubi_active_torque_indices
+            if idx is not None:
+                mean = mean.index_select(1, idx)
+            torque = self._musubi_substep_actions
+            if action.bounds.env_clip or action.state_dependent_scale:
+                lower, upper = helper.compute_activation_torque_bounds(context)
+                if include_passive:
+                    passive = helper.torque_from_activation(
+                        torch.zeros_like(activation),
+                        context,
+                        include_passive_force=True,
+                    )
+                    if idx is not None:
+                        passive = passive.index_select(1, idx)
+                    lower, upper = lower + passive, upper + passive
+            scale = self._torque_action_scale_inv
+            if idx is not None:
+                scale = scale.index_select(0, idx)
+            torque.copy_(mean)
+            if action.state_dependent_scale:
+                torque.addcmul_(
+                    self._musubi_substep_delta_action, (upper - lower) * 0.5
+                )
+                torque.mul_(scale)
+            else:
+                torque.mul_(scale).add_(self._musubi_substep_delta_action)
+            if action.bounds.env_clip:
+                torque.clamp_(min=lower * scale, max=upper * scale)
+            self._clear_applied_force_buffers()
+            self._launch_write_torque_kernel(torque)
+        self._musubi_replay_substep_index = substep + 1
+
+    def pre_physics_step(
+        self, actions: torch.Tensor, *, ref_frame_idx: torch.Tensor | None = None
+    ) -> None:
         if actions.shape[-1] != self._policy_action_dim:
             raise ValueError(
                 f"Expected action dimension {self._policy_action_dim}, got {actions.shape[-1]}."
             )
-        if self._policy_outputs_activation:
-            torch.clamp(actions, 0.0, 1.0, out=self.actions)
-        elif self._uses_mass_pose_coordinator:
-            policy_output = self._mass_action_settings().policy_output
-            assert isinstance(policy_output, MassPosePolicyOutputSettings)
-            self.actions.copy_(actions)
-            self.actions.mul_(policy_output.scale)
+        if self._action_mode == "musubi":
+            if not self._musubi_pending_payload:
+                raise RuntimeError(
+                    "MUSUBI requires a fresh torque replay payload for each step"
+                )
+            self._musubi_pending_payload = False
+            self._musubi_replay_substep_index = 0
+            if self.settings.observations.previous_action == "activation_state":
+                copy_2d_(self.actions, actions)
+                self._prev_action_obs.copy_(self.get_observation_muscle_activation())
+                if ref_frame_idx is not None:
+                    ref_frame_idx.add_(1)
+                return
+        if self._include_prev_actions_obs and not self._uses_mass_pose_coordinator:
+            copy_action_observation_(
+                actions,
+                self.actions,
+                self._prev_action_obs,
+                clamp_activation=self._policy_outputs_activation,
+                frame=ref_frame_idx,
+            )
         else:
-            copy_2d_(self.actions, actions)
-        self._update_prev_action_observation()
+            if self._policy_outputs_activation:
+                torch.clamp(actions, 0.0, 1.0, out=self.actions)
+            elif self._uses_mass_pose_coordinator:
+                policy_output = self._mass_action_settings().policy_output
+                assert isinstance(policy_output, MassPosePolicyOutputSettings)
+                self.actions.copy_(actions)
+                self.actions.mul_(policy_output.scale)
+            else:
+                copy_2d_(self.actions, actions)
+            self._update_prev_action_observation()
+            if ref_frame_idx is not None:
+                ref_frame_idx.add_(1)
         if self._uses_mass_coordinator:
             self._musclenn_substep_counter = 0
 
@@ -126,7 +263,7 @@ class FastMuscleStepMixin:
                     apply_scale,
                     int(self._root_dof_count),
                 ],
-                outputs=[self._qfrc_applied_view],
+                outputs=[self._qfrc_applied_view_wp],
             )
         else:
             wp.launch(
@@ -138,8 +275,30 @@ class FastMuscleStepMixin:
                     apply_scale,
                     int(self._root_dof_count),
                 ],
-                outputs=[self._qfrc_applied_view],
+                outputs=[self._qfrc_applied_view_wp],
             )
+
+    def _write_direct_torque_actions(self) -> None:
+        if (
+            self._has_masked_torque_dofs
+            or self._qfrc_applied_view.shape[1]
+            != self._root_dof_count + self._policy_action_dim
+        ):
+            self._clear_applied_force_buffers()
+            self._launch_write_torque_kernel(self.actions)
+            return
+        self._clear_external_force_buffer()
+        wp.launch(
+            write_generalized_force_actions_overwrite_kernel,
+            dim=(self.num_envs, self._qfrc_applied_view.shape[1]),
+            inputs=[
+                wp.from_torch(self.actions, dtype=wp.float32),
+                self._torque_action_scale_wp,
+                1.0,
+                int(self._root_dof_count),
+            ],
+            outputs=[self._qfrc_applied_view_wp],
+        )
 
     def _prepare_mass_torque_command(self) -> torch.Tensor:
         """Prepare the direct-torque MASS command before the shared MuscleNN suffix.
@@ -148,7 +307,6 @@ class FastMuscleStepMixin:
         physical torque scale masks the policy action.
         """
         if not self._uses_torque_feasible_bounds():
-            self._clear_applied_force_buffers()
             return self._mass_policy_torque_command()
         # Clip a scratch copy: clipping the policy action in place would
         # intersect the bounds of every substep in the control interval.
@@ -203,6 +361,9 @@ class FastMuscleStepMixin:
         self._musclenn_substep_counter += 1
 
     def apply_action(self) -> None:
+        if self._action_mode == "musubi":
+            self._apply_musubi_substep()
+            return
         if self._action_mode == "torque":
             if (
                 self._uses_torque_feasible_bounds()
@@ -211,9 +372,9 @@ class FastMuscleStepMixin:
                 self._prepare_torque_passive_muscle_state()
                 if self._uses_torque_feasible_bounds():
                     self._clip_torque_actions_to_feasible_bounds()
+                self._launch_write_torque_kernel(self.actions)
             else:
-                self._clear_applied_force_buffers()
-            self._launch_write_torque_kernel(self.actions)
+                self._write_direct_torque_actions()
             return
         if self._policy_outputs_activation:
             self._apply_activation_to_qfrc(
@@ -246,21 +407,23 @@ class FastMuscleStepMixin:
         self._apply_mass_command_via_musclenn(torque_actions, passive_torque)
 
     def reset_idx(self, reset_mask: torch.Tensor) -> None:
-        for tensor in (
+        masked_zero_reset_(
+            reset_mask,
             self.actions,
             self._prev_action_obs,
             self.muscle_length,
             self._muscle_force_magnitude,
-        ):
-            _controller_type()._masked_zero_2d_(tensor, reset_mask)
+            self._qfrc_applied_view,
+            self._xfrc_applied_flat_view,
+        )
         if self._uses_mass_coordinator:
             _controller_type()._masked_zero_2d_(
                 self._musclenn_last_activation, reset_mask
             )
+        if self._action_mode == "musubi":
+            self._masked_zero_2d_(self._musubi_substep_activation, reset_mask)
         if self._observe_applied_torque and self._applied_torque_buf is not None:
             _controller_type()._masked_zero_2d_(self._applied_torque_buf, reset_mask)
-        _controller_type()._masked_zero_2d_(self._xfrc_applied_flat_view, reset_mask)
-        _controller_type()._masked_zero_2d_(self._qfrc_applied_view, reset_mask)
 
     # The contract keys a MASS checkpoint must carry, in comparison order.
     # Both `get_checkpoint_state` and `load_checkpoint_state` build their tuple
@@ -310,7 +473,80 @@ class FastMuscleStepMixin:
             "min_std": float(muscle_nn.input_normalization_min_std),
         }
 
+    def _musubi_checkpoint_identity(self) -> dict[str, object]:
+        action = self.settings.action
+        assert isinstance(action, MusubiActionSettings)
+        return {
+            "activation": action.activation.model_dump(),
+            "bounds": action.bounds.model_dump(),
+            "passive_force": self.settings.muscle.passive_force.model_dump(),
+            "state_dependent_scale": action.state_dependent_scale,
+            "policy_action_dim": self.policy_action_dim,
+            "context_dim": self.helper_obs_context_dim,
+            "muscle_names": list(self.muscle_names),
+        }
+
+    def _musubi_checkpoint_state(self) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "identity": self._musubi_checkpoint_identity(),
+            "torque_scale": self._torque_action_scale.detach().clone(),
+            "ema_log": self._adaptive_torque_scale_ema_log.detach().clone(),
+            "last_target": self._adaptive_torque_scale_last_target.detach().clone(),
+            "schedule_step": self._adaptive_torque_scale_schedule_step,
+            "update_count": self._adaptive_torque_scale_update_count,
+        }
+
+    def _load_musubi_checkpoint_state(self, state: object) -> bool:
+        if not isinstance(state, dict) or state.get("schema_version") != 1:
+            raise ValueError("Invalid MUSUBI controller checkpoint schema")
+        if state.get("identity") != self._musubi_checkpoint_identity():
+            raise ValueError(
+                "MUSUBI checkpoint control contract does not match the environment"
+            )
+        destinations = {
+            "torque_scale": self._torque_action_scale,
+            "ema_log": self._adaptive_torque_scale_ema_log,
+            "last_target": self._adaptive_torque_scale_last_target,
+        }
+        staged = {}
+        for key, destination in destinations.items():
+            value = state.get(key)
+            if not isinstance(value, torch.Tensor) or value.shape != destination.shape:
+                raise ValueError(f"MUSUBI checkpoint {key} shape mismatch")
+            value = value.to(destination)
+            if not bool(value.isfinite().all()):
+                raise ValueError(f"MUSUBI checkpoint {key} must be finite")
+            if key != "ema_log" and (
+                bool((value < 0).any())
+                or not torch.equal(value > 0, self._torque_action_scale > 0)
+            ):
+                raise ValueError(
+                    f"MUSUBI checkpoint {key} has incompatible active coordinates"
+                )
+            staged[key] = value
+        schedule_step = state.get("schedule_step")
+        update_count = state.get("update_count")
+        if (
+            type(schedule_step) is not int
+            or type(update_count) is not int
+            or not (0 <= update_count <= schedule_step)
+        ):
+            raise ValueError("Invalid MUSUBI checkpoint update counters")
+        for key, value in staged.items():
+            destinations[key].copy_(value)
+        self._torque_action_scale_inv.copy_(
+            self._torque_action_scale.clamp_min(1e-6).reciprocal()
+        )
+        self._adaptive_torque_scale_schedule_step = schedule_step
+        self._adaptive_torque_scale_update_count = update_count
+        self._musubi_pending_payload = False
+        self._musubi_replay_substep_index = self.control_interval_substeps
+        return True
+
     def get_checkpoint_state(self) -> dict[str, object]:
+        if getattr(self, "_action_mode", None) == "musubi":
+            return {"musubi": self._musubi_checkpoint_state()}
         if (
             not self._uses_mass_coordinator
             or self._musclenn_model is None
@@ -330,6 +566,10 @@ class FastMuscleStepMixin:
 
     def copy_runtime_state_from(self, source: object) -> bool:
         """Copy the evaluation network into existing model storage."""
+        if getattr(self, "_action_mode", None) == "musubi":
+            if getattr(source, "_action_mode", None) != "musubi":
+                raise ValueError("FastMuscle runtime-state modes do not match.")
+            return self._load_musubi_checkpoint_state(source._musubi_checkpoint_state())
         if self._uses_mass_coordinator != bool(
             getattr(source, "_uses_mass_coordinator", False)
         ):
@@ -386,6 +626,20 @@ class FastMuscleStepMixin:
         `INSTANTMIMIC_ALLOW_LEGACY_MASS_CHECKPOINT=1` to load one without
         threading the argument through every caller.
         """
+
+        if getattr(self, "_action_mode", None) == "musubi":
+            if isinstance(state, dict) and "musubi" in state:
+                return self._load_musubi_checkpoint_state(state["musubi"])
+            if self.adaptive_torque_scale_enabled():
+                # The trained policy's action units are the adapted scale; a
+                # fresh environment's starting scale would silently replace it.
+                raise ValueError(
+                    "Adaptive MUSUBI checkpoint has no env_state.musubi controller "
+                    "state, so its adapted torque scale cannot be restored. Load a "
+                    "checkpoint saved with its environment state, or start from "
+                    "policy weights only with policy_init."
+                )
+            return False
 
         if strict_identity is None:
             strict_identity = os.environ.get(
@@ -604,7 +858,12 @@ class FastMuscleStepMixin:
         policy's inference path and loads with it. Its optimizer and shuffle
         state start fresh, as the agent's optimizers do. A payload saved
         on a model without this one's passive DOFs is widened onto them.
+
+        MUSUBI restores nothing: its policy is the actor alone, and the torque
+        scale with its adaptive statistics belongs to the new run.
         """
+        if getattr(self, "_action_mode", None) == "musubi":
+            return False
         if not isinstance(state, dict) or not self._uses_mass_coordinator:
             return False
         payload = state.get("mass")

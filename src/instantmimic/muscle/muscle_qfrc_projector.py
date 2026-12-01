@@ -2885,6 +2885,108 @@ def eval_muscle_force_velocity_state_kernel(
 
 
 @wp.kernel(enable_backward=False)
+def eval_muscle_force_velocity_magnitude_kernel(
+    transformed_waypoints: wp.array2d(dtype=wp.vec3),
+    muscle_waypoint_start: wp.array(dtype=wp.int32),
+    muscle_params: wp.array2d(dtype=wp.float32),
+    muscle_rest_length: wp.array(dtype=wp.float32),
+    force_velocity_length_scale: wp.array(dtype=wp.float32),
+    activation: wp.array2d(dtype=wp.float32),
+    qvel: wp.array2d(dtype=wp.float32),
+    moment: wp.array2d(dtype=wp.float32),
+    muscle_dof_offsets: wp.array(dtype=wp.int32),
+    muscle_dof_torque_idx: wp.array(dtype=wp.int32),
+    root_dof_count: int,
+    muscle_force_scale: float,
+    muscle_length_norm_min: float,
+    muscle_length_norm_max: float,
+    vmax: float,
+    fvmax: float,
+    clamp_activation: float,
+    include_active: float,
+    active_force_model_params: wp.vec3,
+    muscle_length: wp.array2d(dtype=wp.float32),
+    effective_activation: wp.array2d(dtype=wp.float32),
+    length_velocity: wp.array2d(dtype=wp.float32),
+    force_velocity_multiplier: wp.array2d(dtype=wp.float32),
+    force_velocity_slope: wp.array2d(dtype=wp.float32),
+    include_passive: float,
+    passive_force_model_params: wp.vec3,
+    muscle_force_magnitude: wp.array2d(dtype=wp.float32),
+):
+    """Compute FV state and force with one traversal of each muscle path."""
+    env_idx, muscle_idx = wp.tid()
+    waypoint_begin = muscle_waypoint_start[muscle_idx]
+    waypoint_end = muscle_waypoint_start[muscle_idx + 1]
+    length = float(0.0)
+    for waypoint_idx in range(waypoint_begin, waypoint_end - 1):
+        length += segment_length_wp(
+            env_idx,
+            waypoint_idx,
+            transformed_waypoints,
+        )
+    muscle_length[env_idx, muscle_idx] = length
+
+    velocity = float(0.0)
+    begin = muscle_dof_offsets[muscle_idx]
+    end = muscle_dof_offsets[muscle_idx + 1]
+    for entry_idx in range(begin, end):
+        full_dof = muscle_dof_torque_idx[entry_idx] + root_dof_count
+        velocity -= moment[env_idx, entry_idx] * qvel[env_idx, full_dof]
+
+    response = muscle_force_velocity_response_wp(
+        length,
+        velocity,
+        activation[env_idx, muscle_idx],
+        muscle_params[muscle_idx, 0],
+        muscle_params[muscle_idx, 1],
+        muscle_params[muscle_idx, 2],
+        muscle_params[muscle_idx, 3],
+        muscle_rest_length[muscle_idx],
+        force_velocity_length_scale[muscle_idx],
+        muscle_force_scale,
+        muscle_length_norm_min,
+        muscle_length_norm_max,
+        vmax,
+        fvmax,
+        clamp_activation,
+        include_active,
+        active_force_model_params,
+    )
+    effective_activation[env_idx, muscle_idx] = response[0]
+    length_velocity[env_idx, muscle_idx] = velocity
+    force_velocity_multiplier[env_idx, muscle_idx] = response[1]
+    force_velocity_slope[env_idx, muscle_idx] = response[2]
+    activation_for_force = response[0]
+    f0 = muscle_params[muscle_idx, 0]
+    l_m0 = muscle_params[muscle_idx, 1]
+    l_t0 = muscle_params[muscle_idx, 2]
+    pen_angle = muscle_params[muscle_idx, 3]
+    l_m_norm = normalized_muscle_length_wp(
+        length,
+        l_m0,
+        l_t0,
+        muscle_rest_length[muscle_idx],
+        muscle_length_norm_min,
+        muscle_length_norm_max,
+    )
+    muscle_force_magnitude[env_idx, muscle_idx] = (
+        force_magnitude_from_activation_model_wp(
+            activation_for_force,
+            float(0.0),
+            include_active,
+            include_passive,
+            f0,
+            pen_angle,
+            muscle_force_scale,
+            l_m_norm,
+            active_force_model_params,
+            passive_force_model_params,
+        )
+    )
+
+
+@wp.kernel(enable_backward=False)
 def apply_muscle_implicit_qderiv_kernel(
     moment: wp.array2d(dtype=wp.float32),
     force_velocity_slope: wp.array2d(dtype=wp.float32),
@@ -3761,7 +3863,28 @@ def write_generalized_force_actions_kernel(
     value = actions[env_idx, torque_idx]
     if apply_scale != 0.0:
         value *= torque_scale[torque_idx]
-    qfrc_applied[env_idx, torque_idx + root_dof_count] += value
+    col = torque_idx + root_dof_count
+    qfrc_applied[env_idx, col] = qfrc_applied[env_idx, col] + value
+
+
+@wp.kernel(enable_backward=False)
+def write_generalized_force_actions_overwrite_kernel(
+    actions: wp.array2d(dtype=wp.float32),
+    torque_scale: wp.array(dtype=wp.float32),
+    apply_scale: float,
+    root_dof_count: int,
+    qfrc_applied: wp.array2d(dtype=wp.float32),
+):
+    """Overwrite all columns of ``qfrc_applied``: zero root prefix and write scaled actions."""
+    env_idx, col = wp.tid()
+    if col < root_dof_count:
+        qfrc_applied[env_idx, col] = 0.0
+        return
+    torque_idx = col - root_dof_count
+    value = actions[env_idx, torque_idx]
+    if apply_scale != 0.0:
+        value = value * torque_scale[torque_idx]
+    qfrc_applied[env_idx, col] = value
 
 
 @wp.kernel(enable_backward=False)
@@ -3778,7 +3901,8 @@ def write_generalized_force_actions_indexed_kernel(
     value = actions[env_idx, compact_idx]
     if apply_scale != 0.0:
         value *= torque_scale[full_idx]
-    qfrc_applied[env_idx, full_idx + root_dof_count] += value
+    col = full_idx + root_dof_count
+    qfrc_applied[env_idx, col] = qfrc_applied[env_idx, col] + value
 
 
 @wp.kernel(enable_backward=False)
@@ -3969,6 +4093,7 @@ __all__ = [
     "eval_muscle_force_magnitude_velocity_kernel",
     "compute_body_cvel_kernel",
     "eval_muscle_force_velocity_curve_kernel",
+    "eval_muscle_force_velocity_magnitude_kernel",
     "eval_muscle_force_velocity_state_kernel",
     "eval_lbs_muscle_sparse_moment_kernel",
     "eval_lbs_muscle_sparse_moment_atomic_kernel",
@@ -3996,4 +4121,5 @@ __all__ = [
     "sparse_moment_length_velocity_kernel",
     "write_generalized_force_actions_indexed_kernel",
     "write_generalized_force_actions_kernel",
+    "write_generalized_force_actions_overwrite_kernel",
 ]

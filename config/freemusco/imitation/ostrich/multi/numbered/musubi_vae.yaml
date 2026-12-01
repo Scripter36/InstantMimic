@@ -1,0 +1,13 @@
+# @package _global_
+# Canonical FreeMusco configuration.
+defaults:
+  - musubi
+  - /freemusco/imitation/ostrich/multi/presets/vae
+  - _self_
+
+experiment:
+  directory: freemusco/imitation/ostrich/multi/numbered/musubi_vae
+  write_interval: 3
+  episode_metrics_interval: 3
+  writer_max_queue: 256
+  writer_flush_secs: 120

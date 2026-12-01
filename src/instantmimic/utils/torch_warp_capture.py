@@ -10,6 +10,8 @@ for the process lifetime.
 """
 
 import ctypes
+import gc
+import threading
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -18,10 +20,55 @@ from typing import Any
 import torch
 import warp as wp
 
-# Wrappers this module owns, keyed by CUDA stream handle. An entry is never
-# replaced: replacing it would collect the previous wrapper and unregister the
-# handle under every other wrapper sharing it.
-_WARP_STREAMS: dict[int, Any] = {}
+# Wrappers this module owns, keyed by CUDA stream handle (or `(device_key, 0)`
+# for the null/default stream so distinct devices never alias handle 0). An
+# entry is never replaced: replacing it would collect the previous wrapper and
+# unregister the handle under every other wrapper sharing it.
+_WARP_STREAMS: dict[int | tuple[str, int], Any] = {}
+_WARP_STREAMS_LOCK = threading.Lock()
+_GC_SUSPEND_LOCK = threading.RLock()
+_GC_SUSPEND_DEPTH = 0
+_GC_WAS_ENABLED = False
+
+
+@contextmanager
+def suspend_gc_for_cuda_graph_capture() -> Iterator[None]:
+    """Flush cyclic garbage and pause cyclic GC across CUDA graph capture.
+
+    Collecting dead cyclic CUDA wrappers (such as pinned ``wp.array`` objects
+    calling ``cuMemFreeHost`` or graph wrappers calling ``cuGraphExecDestroy``)
+    while a stream is capturing invalidates the capture. Nested or overlapping
+    captures keep cyclic GC disabled until the outermost capture finishes.
+    """
+    global _GC_SUSPEND_DEPTH, _GC_WAS_ENABLED
+    with _GC_SUSPEND_LOCK:
+        if _GC_SUSPEND_DEPTH == 0:
+            _GC_WAS_ENABLED = gc.isenabled()
+            if _GC_WAS_ENABLED:
+                # Disable GC and bump depth before gc.collect() so a re-entrant
+                # finalizer neither re-triggers collection nor deadlocks on exit.
+                gc.disable()
+                _GC_SUSPEND_DEPTH += 1
+                try:
+                    gc.collect()
+                except BaseException:
+                    _GC_SUSPEND_DEPTH -= 1
+                    if _GC_SUSPEND_DEPTH == 0 and _GC_WAS_ENABLED:
+                        _GC_WAS_ENABLED = False
+                        gc.enable()
+                    raise
+            else:
+                _GC_SUSPEND_DEPTH += 1
+        else:
+            _GC_SUSPEND_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _GC_SUSPEND_LOCK:
+            _GC_SUSPEND_DEPTH -= 1
+            if _GC_SUSPEND_DEPTH == 0 and _GC_WAS_ENABLED:
+                _GC_WAS_ENABLED = False
+                gc.enable()
 
 
 def stream_handle(stream: Any) -> int:
@@ -34,6 +81,8 @@ def warp_stream_for_handle(
     handle: int,
     current: Any,
     create: Callable[[int], Any],
+    *,
+    device_key: str | None = None,
 ) -> Any:
     """The one Warp stream for a CUDA handle.
 
@@ -47,15 +96,29 @@ def warp_stream_for_handle(
     stream for the handle, that wrapper is adopted and retained here rather
     than creating a second registration of the same handle.
     """
-    cached = _WARP_STREAMS.get(int(handle))
-    if cached is not None:
-        return cached
-    if current is not None and stream_handle(current) == int(handle):
-        _WARP_STREAMS[int(handle)] = current
-        return current
-    created = create(int(handle))
-    _WARP_STREAMS[int(handle)] = created
-    return created
+    raw_handle = int(handle)
+    cache_key: int | tuple[str, int] = (
+        (device_key, 0) if (raw_handle == 0 and device_key is not None) else raw_handle
+    )
+    with _WARP_STREAMS_LOCK:
+        cached = _WARP_STREAMS.get(cache_key)
+        if cached is not None:
+            return cached
+        current_device = getattr(current, "device", None)
+        if (
+            current is not None
+            and stream_handle(current) == raw_handle
+            and (
+                device_key is None
+                or current_device is None
+                or str(current_device) == device_key
+            )
+        ):
+            _WARP_STREAMS[cache_key] = current
+            return current
+        created = create(raw_handle)
+        _WARP_STREAMS[cache_key] = created
+        return created
 
 
 def warp_stream_from_torch(torch_stream: Any) -> Any:
@@ -69,7 +132,20 @@ def warp_stream_from_torch(torch_stream: Any) -> Any:
         stream._torch_stream = torch_stream
         return stream
 
-    return warp_stream_for_handle(handle, wp.get_stream(warp_device), create)
+    stream = warp_stream_for_handle(
+        handle,
+        wp.get_stream(warp_device),
+        create,
+        device_key=str(warp_device),
+    )
+    if (
+        getattr(stream, "_torch_stream", None) is None
+        and isinstance(torch_stream, torch.cuda.Stream)
+        and stream_handle(stream) == handle
+        and str(torch_stream.device) == str(stream.device)
+    ):
+        stream._torch_stream = torch_stream
+    return stream
 
 
 class _TorchOwnedWarpGraph(wp.Graph):
@@ -123,14 +199,27 @@ def _initialize_blas_for_capture(torch_stream: torch.cuda.Stream) -> None:
 
 
 @contextmanager
-def capture_warp_graph(*, stream: wp.Stream) -> Iterator[wp.ScopedCapture]:
+def capture_warp_graph(
+    *, stream: wp.Stream, pool: Any = None
+) -> Iterator[wp.ScopedCapture]:
     """Keep Torch temporaries alive while Warp replays the mixed graph."""
     owner = torch.cuda.CUDAGraph(keep_graph=True)
-    torch_stream = wp.stream_to_torch(stream)
+    existing_torch_stream = getattr(stream, "_torch_stream", None)
+    torch_stream = (
+        existing_torch_stream
+        if isinstance(existing_torch_stream, torch.cuda.Stream)
+        and stream_handle(existing_torch_stream) == stream_handle(stream)
+        and str(existing_torch_stream.device) == str(stream.device)
+        else wp.stream_to_torch(stream)
+    )
     _initialize_blas_for_capture(torch_stream)
-    with torch.cuda.graph(
-        owner, stream=torch_stream, capture_error_mode="thread_local"
-    ):
-        with wp.ScopedCapture(stream=stream, external=True) as capture:
-            yield capture
+    with suspend_gc_for_cuda_graph_capture():
+        with torch.cuda.graph(
+            owner,
+            pool=pool,
+            stream=torch_stream,
+            capture_error_mode="thread_local",
+        ):
+            with wp.ScopedCapture(stream=stream, external=True) as capture:
+                yield capture
     capture.graph = _TorchOwnedWarpGraph(capture.graph, owner)

@@ -23,3 +23,10 @@ experiment:
   episode_metrics_interval: 5
   writer_max_queue: 256
   writer_flush_secs: 120
+agent:
+  activation_regularization:
+    target: 0.0
+  activation_bounds:
+    tolerance_bounds:
+    - 0.0
+    - 0.0

@@ -6,6 +6,8 @@ Developers. This module changes no simulator kernels or integration stages.
 
 from __future__ import annotations
 
+import copy
+
 import mujoco
 import torch
 import warp as wp
@@ -207,6 +209,20 @@ class WaypointWrapping(torch.nn.Module):
         result = super()._apply(fn, recurse=recurse)
         self._refresh_views()
         return result
+
+    def __deepcopy__(self, memo):
+        """Copy the table and view the copy's own tensors from Warp."""
+        clone = type(self).__new__(type(self))
+        memo[id(self)] = clone
+        views = ("point_arc", "inputs")
+        state = {
+            name: value for name, value in self.__dict__.items() if name not in views
+        }
+        clone.__dict__.update(copy.deepcopy(state, memo))
+        clone.point_arc = None
+        clone.inputs = []
+        clone._refresh_views()
+        return clone
 
     def kernel_state(self, state):
         result = WaypointWrapKernelState()

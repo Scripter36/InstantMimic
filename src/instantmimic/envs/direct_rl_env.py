@@ -34,6 +34,7 @@ from omegaconf.errors import (
 from instantmimic.envs.common import VecEnvObs, VecEnvStepReturn
 from instantmimic.envs.config_access import get_value
 from instantmimic.envs.control_pipeline import (
+    ControlPayload,
     make_direct_control_runtime_spec,
     resolve_control_pipeline,
 )
@@ -3576,6 +3577,12 @@ class DirectRLEnv(gym.Env):
             batch_size=self.num_envs,
             fill_value=0,
         )
+
+    def set_control_payload(self, payload: ControlPayload) -> None:
+        setter = getattr(self._control_pipeline, "set_payload", None)
+        if not callable(setter):
+            raise ValueError("The environment does not accept a control payload")
+        setter(payload)
 
     def get_control_runtime_spec(self):
         spec = self._control_pipeline.runtime_spec()

@@ -32,7 +32,7 @@ class FreemuscoRunProfile:
     supports_dynamic_target_forward_velocity: bool
 
     @classmethod
-    def from_cfg(cls, cfg: Any) -> FreemuscoRunProfile:
+    def from_cfg(cls, cfg: Any, *, qpos_observation_skip: str) -> FreemuscoRunProfile:
         species = str(cfg_get(cfg, "species", "")).strip()
         if not species:
             raise ValueError("FreemuscoRunEnv requires cfg.species.")
@@ -48,17 +48,6 @@ class FreemuscoRunProfile:
         )
         forward_joint_name = cfg_get(cfg, "forward_joint_name", None)
         torso_body_name = cfg_get(cfg, "torso_body_name", None)
-        qpos_observation_skip = (
-            str(
-                cfg_get(
-                    cfg,
-                    "qpos_observation_skip",
-                    "forward_joint" if forward_joint_name else "first",
-                )
-            )
-            .strip()
-            .lower()
-        )
         torso_tilt_source = (
             str(
                 cfg_get(

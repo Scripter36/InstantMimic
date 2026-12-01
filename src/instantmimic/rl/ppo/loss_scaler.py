@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import torch
 
 from instantmimic.rl.optimizers import (
+    CapturableMuon,
     HybridMuonAdamW,
     optimizer_step_if_finite,
+    optimizer_step_parallel_muon_if_finite,
     prepare_optimizer_state,
 )
 
@@ -63,22 +65,44 @@ class CapturableLossScaler(torch.nn.Module):
     def unscale_(self, optimizer: torch.optim.Optimizer | HybridMuonAdamW) -> None:
         self.found_inf.zero_()
         inverse_scale = self.scale.reciprocal()
-        for group in optimizer.param_groups:
-            for param in group["params"]:
-                if param.grad is not None:
-                    self.found_inf.logical_or_(~torch.isfinite(param.grad).all())
-                    param.grad.mul_(inverse_scale)
-                    self.found_inf.logical_or_(~torch.isfinite(param.grad).all())
-        # Sanitize the entire transaction before clipping and candidate stepping.
-        # Zeroing just a bad entry, or multiplying NaN by zero, is insufficient.
-        for group in optimizer.param_groups:
-            for param in group["params"]:
-                if param.grad is not None:
-                    param.grad.copy_(torch.where(self.found_inf, 0.0, param.grad))
+        grads = [
+            param.grad
+            for group in optimizer.param_groups
+            for param in group["params"]
+            if param.grad is not None
+        ]
+        if grads:
+            pre_norm = torch.stack(torch._foreach_norm(grads, ord=float("inf")))
+            torch._foreach_mul_(grads, inverse_scale)
+            post_norm = torch.stack(torch._foreach_norm(grads, ord=float("inf")))
+            self.found_inf.copy_(
+                (~torch.isfinite(pre_norm) | ~torch.isfinite(post_norm)).any()
+            )
+            for grad in grads:
+                grad.copy_(torch.where(self.found_inf, 0.0, grad))
 
     @torch.no_grad()
     def step(self, optimizer: torch.optim.Optimizer | HybridMuonAdamW) -> None:
         optimizer_step_if_finite(optimizer, self.found_inf.float())
+        self._advance_step_state()
+
+    @torch.no_grad()
+    def step_parallel_muon(
+        self,
+        optimizer: HybridMuonAdamW | CapturableMuon,
+        *,
+        side_streams: Sequence[torch.cuda.Stream],
+        compile_mode: str,
+    ) -> None:
+        optimizer_step_parallel_muon_if_finite(
+            optimizer,
+            self.found_inf.float(),
+            side_streams=side_streams,
+            compile_mode=compile_mode,
+            on_main_stream=self._advance_step_state,
+        )
+
+    def _advance_step_state(self) -> None:
         self.skipped_steps.add_(self.found_inf)
         next_tracker = self.growth_tracker + 1
         grow = next_tracker >= self.growth_interval

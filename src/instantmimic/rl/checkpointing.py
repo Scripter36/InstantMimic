@@ -599,13 +599,15 @@ class CheckpointManager:
         # Settle any other pending checkpoint copies before writing the payload.
         self._wait_for_pending_gpu_work()
 
-        payload, ready_event = self._snapshot_to_cpu_payload(
-            self._best_candidate_snapshot
-        )
+        snapshot_source = self._best_candidate_snapshot
+        if self._best_candidate_env_state is not None:
+            snapshot_source = {
+                **snapshot_source,
+                "env_state": self._best_candidate_env_state,
+            }
+        payload, ready_event = self._snapshot_to_cpu_payload(snapshot_source)
         if ready_event is not None:
             self._synchronize_checkpoint_work(ready_event)
-        if self._best_candidate_env_state is not None:
-            payload["env_state"] = self._best_candidate_env_state
 
         self._attach_checkpoint_metadata(payload)
         self._write_payload(path, payload)

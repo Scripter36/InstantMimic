@@ -3,5 +3,80 @@ defaults:
 - /snu_humanoid/presets/muscle_dynamics_env@_global_
 - _self_
 env:
+  observation_space: 162
   action:
     type: musubi
+    space: 284
+    scale: auto
+    activation:
+      function: clamp
+      clamp_in_env: true
+    state_dependent_scale: false
+    adaptive_scale:
+      enabled: true
+      percentile: 95.0
+      margin: 1.0
+      ema_alpha: 0.05
+      sample_count: 4096
+      batch_size: 512
+      warmup_updates: 5
+      update_interval: 1
+      min_scale: 0.001
+      update_ratio:
+      - 0.98
+      - 1.02
+    bounds:
+      env_clip: false
+      actor_clip: false
+      chunk_size: 16
+  muscle:
+    passive_force:
+      env: false
+      actor: true
+  use_parallelized_kernel_launch: true
+  use_optimized_kernel: true
+agent:
+  class: PPO
+  rollouts: 16
+  discount_factor: 0.99
+  optimizer:
+    type: adam
+  time_limit_bootstrap: false
+  grad_norm_clip: 1.0
+  state_preprocessor: RunningStandardScaler
+  learning_epochs: 5
+  mini_batches: 4
+  gae_lambda: 0.95
+  learning_rate:
+    bounds:
+    - 1.0e-06
+    - 0.01
+    initial: 0.0001
+    scheduler:
+      type: kl_adaptive
+      threshold: 0.1
+      factor: 1.5
+  value_preprocessor: RunningStandardScaler
+  ratio_clip: 0.2
+  value_clip: 0.2
+  clip_predicted_values: true
+  entropy_loss_scale: 0.0
+  value_loss_scale: 2.0
+models:
+  shared: true
+  actor:
+    architecture: mlp
+    layers:
+    - 512
+    - 512
+    - 256
+    activation: elu
+    normalization: none
+    distribution:
+      std: parameter
+      initial_log_std: -1.8
+      log_std_bounds:
+      - -20.0
+      - 2.0
+      bound_mode: clamp
+      action_transform: none

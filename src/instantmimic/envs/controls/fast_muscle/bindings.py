@@ -173,6 +173,7 @@ class FastMuscleExecutionBindings:
     install_implicit_velocity_derivative_hook: (
         Callable[[Callable[..., None]], None] | None
     )
+    writes_xfrc_applied: bool = True
 
     @classmethod
     def from_host(cls, host: Any) -> FastMuscleExecutionBindings:
@@ -197,6 +198,7 @@ class FastMuscleExecutionBindings:
                 "_install_mjw_implicit_velocity_derivative_hook",
                 None,
             ),
+            writes_xfrc_applied=bool(getattr(host, "writes_xfrc_applied", True)),
         )
 
 

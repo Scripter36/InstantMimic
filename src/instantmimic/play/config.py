@@ -277,6 +277,20 @@ def lower_playback_execution_config(
     return runtime_cfg
 
 
+def _apply_v2_free_run_seam(env_cfg) -> None:
+    """Apply the schema-v1 free-run seam override to a schema-v2 motion loop.
+
+    V1 free-run set ``env.motion.loop.smooth=true``. Under a v2 ``auto`` or
+    ``wrap`` loop the loader applies it per clip as v1 did: it smooths each
+    wrapping clip, derives the final BVH or MimicKit velocity across the seam,
+    keeps the authored HDF5 seam velocity, and leaves clamped clips open.
+    """
+    motion = env_cfg.get("motion", None)
+    loop = None if motion is None else motion.get("loop", None)
+    if loop is not None and str(loop.get("kind", "auto")) != "clamp":
+        loop.smooth = True
+
+
 def apply_play_free_run_overrides(cfg: DictConfig) -> None:
     if not bool(cfg.get("play_free_run", False)):
         return
@@ -348,11 +362,14 @@ def apply_play_free_run_overrides(cfg: DictConfig) -> None:
                 env_cfg.terminate_at_motion_end = False
         if "imitation_reward_threshold" in env_cfg:
             env_cfg.imitation_reward_threshold = -1000000000.0
-        motion = env_cfg.get("motion", None)
-        if motion is not None:
-            loop = motion.get("loop", None)
-            if loop is not None:
-                loop.smooth = True
+        if env_cfg.get("schema_version") == 2:
+            _apply_v2_free_run_seam(env_cfg)
+        else:
+            motion = env_cfg.get("motion", None)
+            if motion is not None:
+                loop = motion.get("loop", None)
+                if loop is not None:
+                    loop.smooth = True
         if "motion_loop" in env_cfg:
             env_cfg.motion_loop = True
         if "reward_combination" in env_cfg:

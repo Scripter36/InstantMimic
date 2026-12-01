@@ -77,7 +77,7 @@ def test_motion_file_is_checked_separately_from_model(tmp_path, monkeypatch):
         audit._validate_assets(cfg, declarations={}, deferred=set())
 
 
-def _write_unavailable_task(root):
+def _write_incomplete_musubi_task(root):
     config = root / "config/robot/walk.yaml"
     config.parent.mkdir(parents=True)
     config.write_text(
@@ -87,32 +87,28 @@ def _write_unavailable_task(root):
     return config
 
 
-def test_unavailable_method_passes_composition_and_asset_validation(
-    tmp_path, monkeypatch
-):
-    _write_unavailable_task(tmp_path)
+def test_musubi_reports_semantic_errors_after_asset_validation(tmp_path, monkeypatch):
+    _write_incomplete_musubi_task(tmp_path)
     model = tmp_path / "data/robot/model.xml"
     model.parent.mkdir(parents=True)
     model.write_text("<mujoco/>")
     monkeypatch.setattr(audit, "ROOT", tmp_path)
     report = audit.audit()
-    assert report["status"] == "passed"
-    assert not report["failures"]
+    assert report["status"] == "failed"
+    assert report["failures"][0]["error_type"] == "ConfigSchemaError"
     assert report["configurations"] == ["robot/walk"]
 
 
-def test_unavailable_method_does_not_hide_a_missing_asset(tmp_path, monkeypatch):
-    _write_unavailable_task(tmp_path)
+def test_incomplete_musubi_config_reports_missing_asset(tmp_path, monkeypatch):
+    _write_incomplete_musubi_task(tmp_path)
     monkeypatch.setattr(audit, "ROOT", tmp_path)
     report = audit.audit()
     assert report["status"] == "failed"
     assert "model.xml" in report["failures"][0]["message"]
 
 
-def test_unrelated_abstract_error_is_not_an_availability_exemption(
-    tmp_path, monkeypatch
-):
-    _write_unavailable_task(tmp_path)
+def test_config_audit_reports_unexpected_not_implemented_errors(tmp_path, monkeypatch):
+    _write_incomplete_musubi_task(tmp_path)
     model = tmp_path / "data/robot/model.xml"
     model.parent.mkdir(parents=True)
     model.write_text("<mujoco/>")

@@ -56,7 +56,10 @@ def actual_controller(monkeypatch):
         settings = FastMuscleControlSettings.from_cfg(
             {
                 "action": action,
-                "observations": {"previous_action": None, "muscle_geometry": geometry},
+                "observations": {
+                    "previous_action": False,
+                    "muscle_geometry": {} if geometry else False,
+                },
                 "activation_visualization": {"enabled": False},
             }
         )

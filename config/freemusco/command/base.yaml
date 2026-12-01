@@ -4,9 +4,11 @@ defaults:
 - _self_
 task: FreeMusco-OstrichCommand-FastMuscle-v0
 env:
+  schema_version: 2
   motion_loop: true
   reward:
     alive: 0.05
+    velocity_seam_policy: fade
     tracking:
       type: joint
       pose:
@@ -25,7 +27,8 @@ env:
     combination:
       type: product
   loop_boundary_vel_extrapolate: false
-  loop_boundary_vel_from_first_frame: false
+  loop_boundary_vel_from_first_frame: true
+  motion_velocity_source: derive
   smooth_cycle: true
   random_init: true
   ghost_offset:
@@ -42,7 +45,7 @@ env:
   activation_visualization:
     enabled: true
   observations:
-    previous_action: null
+    previous_action: false
     applied_torque: false
   imitation_reward_threshold: 0.0
   termination_height: 0.6
@@ -59,5 +62,19 @@ env:
   point_goal_bonus: 2.0
   point_goal_stall_penalty_weight: 0.05
   point_goal_min_progress_for_stall: 0.01
+models:
+  actor:
+    architecture: mlp
+    layers: [512, 512, 256]
+    activation: silu
+    normalization: none
+agent:
+  mini_batches: 4
+  entropy_loss_scale: 0.0001
+  value_loss_scale: 3.5
+  optimizer:
+    eps: 2.0e-5
+  learning_rate:
+    initial: 1.0e-4
 trainer:
   max_iterations: 1000

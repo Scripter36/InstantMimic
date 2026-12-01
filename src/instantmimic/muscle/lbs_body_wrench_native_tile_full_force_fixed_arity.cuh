@@ -251,7 +251,9 @@ if (lane_idx < muscle_count) {
     const int model_muscle = muscle_order.data[muscle_idx];
     float muscle_activation = *ARR2_PTR(activation, float, env_idx, model_muscle);
     if (clamp_activation != 0) {
-        muscle_activation = fminf(fmaxf(muscle_activation, 0.0f), 1.0f);
+        muscle_activation = isnan(muscle_activation)
+            ? muscle_activation
+            : fminf(fmaxf(muscle_activation, 0.0f), 1.0f);
     }
     const float normalized_velocity = muscle_velocity / velocity_scale.data[model_muscle];
     const float fv_rise = fvmax - 1.0f;
@@ -269,10 +271,14 @@ if (lane_idx < muscle_count) {
     }
     float force_scale = active * (muscle_activation * fv_curve);
 #else
-    float force_scale = active * activation.data[
-        static_cast<int64_t>(env_idx) * activation.strides[0] / sizeof(float) +
-        static_cast<int64_t>(muscle_idx) * activation.strides[1] / sizeof(float)
-    ];
+    const int model_muscle = muscle_order.data[muscle_idx];
+    float muscle_activation = *ARR2_PTR(activation, float, env_idx, model_muscle);
+    if (clamp_activation != 0) {
+        muscle_activation = isnan(muscle_activation)
+            ? muscle_activation
+            : fminf(fmaxf(muscle_activation, 0.0f), 1.0f);
+    }
+    float force_scale = active * muscle_activation;
 #endif
 #if __INSTANTMIMIC_PASSIVE_MODEL__ == 1
     if (l_delta >= 0.0f) {

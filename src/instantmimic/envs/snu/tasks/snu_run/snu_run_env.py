@@ -16,10 +16,12 @@ import torch
 import warp as wp
 from pymotion.rotations import quat_torch
 
+from instantmimic.envs.config_schema import EnvConfigSchema
 from instantmimic.envs.direct_rl_env import DirectRLEnv
 
 from .control_resolver import make_default_control_cfg
 from .joint_state import JointStateProjection
+from .observation_config import FAMILY, parse_observations
 from .snu_run_env_cfg import SNURunEnvCfg
 
 _ROOT_OBSERVATION_DIM = 12
@@ -98,6 +100,7 @@ def normalize_angle(x):
 
 
 class SNURunEnv(DirectRLEnv):
+    env_config_schema = EnvConfigSchema(FAMILY, 2)
     cfg: SNURunEnvCfg
 
     def __init__(
@@ -106,6 +109,8 @@ class SNURunEnv(DirectRLEnv):
         render_mode: str | None = None,
         **kwargs,
     ):
+        self.env_config_schema.validate(cfg)
+        self._angular_velocity_scale, observation_block = parse_observations(cfg)
         configured_observation_space = int(cfg.observation_space)
         if configured_observation_space != _TASK_OBSERVATION_DIM:
             raise ValueError(
@@ -114,7 +119,7 @@ class SNURunEnv(DirectRLEnv):
             )
         if getattr(cfg, "control", None) is None:
             self._control_pipeline = make_default_control_cfg(
-                cfg
+                cfg, observations=observation_block
             ).build_control_pipeline()
         self._task_obs_dim = _TASK_OBSERVATION_DIM
         self._obs_main_dim = _TASK_OBSERVATION_DIM
@@ -244,6 +249,23 @@ class SNURunEnv(DirectRLEnv):
         if callable(finalizer):
             finalizer(self)
 
+    def get_checkpoint_state(self) -> dict[str, object]:
+        state = super().get_checkpoint_state()
+        if self.get_control_runtime_spec().action_mode == "musubi":
+            state.update(self._control_pipeline.get_checkpoint_state())
+        return state
+
+    def load_checkpoint_state(self, state: dict[str, object] | None) -> bool:
+        restored = super().load_checkpoint_state(state)
+        if self.get_control_runtime_spec().action_mode == "musubi":
+            return self._control_pipeline.load_checkpoint_state(state) or restored
+        return restored
+
+    def load_policy_init_state(self, state: dict[str, object] | None) -> bool:
+        if self.get_control_runtime_spec().action_mode == "musubi":
+            return self._control_pipeline.load_policy_init_state(state)
+        return False
+
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._mechanical_power_sum.zero_()
         return DirectRLEnv._pre_physics_step(self, actions)
@@ -349,7 +371,7 @@ class SNURunEnv(DirectRLEnv):
         tensors = (
             self.torso_position[:, 2].view(-1, 1),
             self.vel_loc,
-            self.angvel_loc * self.cfg.angular_velocity_scale,
+            self.angvel_loc * self._angular_velocity_scale,
             normalize_angle(self.yaw).unsqueeze(-1),
             normalize_angle(self.roll).unsqueeze(-1),
             normalize_angle(self.angle_to_target).unsqueeze(-1),

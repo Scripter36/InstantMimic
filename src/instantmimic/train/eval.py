@@ -712,6 +712,11 @@ class TrainingEvalController:
         self._pending_eval: _PendingTrainingEval | None = None
 
     @property
+    def has_pending_eval(self) -> bool:
+        """Whether an overlap evaluation is still waiting to be finished."""
+        return self._pending_eval is not None
+
+    @property
     def eval_time_ns_acc(self) -> int:
         overlap_ns = int(
             getattr(self.checkpoint_controller, "eval_checkpoint_overlap_time_ns", 0)

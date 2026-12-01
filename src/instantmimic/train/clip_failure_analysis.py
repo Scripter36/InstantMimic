@@ -799,6 +799,9 @@ def reload_analysis_runtime_checkpoint(
         env=runtime.env_raw,
         checkpoint_path=checkpoint_path_resolved,
     )
+    # The policy runner evaluates frozen copies of the policy and normalizer;
+    # without a refresh it keeps scoring the previously loaded checkpoint.
+    runtime.policy_runner.refresh_preallocated_policy_state()
     runtime.checkpoint_path = checkpoint_path_resolved
     runtime.run_log_dir = checkpoint_path_resolved.parent.parent.resolve()
     return runtime
@@ -818,6 +821,9 @@ def prewarm_analysis_runtime_graphs(runtime: LoadedAnalysisRuntime) -> None:
                 runtime.policy_runner.policy_mean_into(
                     obs_policy,
                     runtime.policy_actions,
+                )
+                runtime.policy_runner.install_musubi_replay_payload(
+                    runtime.env_raw, obs_policy, runtime.policy_actions
                 )
                 if use_fast_step_with_io:
                     step_with_io(runtime.step_io)
@@ -1304,6 +1310,9 @@ def run_anchor_scan(
                     runtime.policy_runner.policy_mean_into(
                         obs_policy,
                         runtime.policy_actions,
+                    )
+                    runtime.policy_runner.install_musubi_replay_payload(
+                        runtime.env_raw, obs_policy, runtime.policy_actions
                     )
                     if use_fast_step_with_io:
                         step_with_io(runtime.step_io)

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Any
 
 from instantmimic.envs.direct_rl_env_cfg import DirectRLEnvCfg
 
@@ -18,4 +19,5 @@ class SNURunEnvCfg(DirectRLEnvCfg):
     death_cost: float
     termination_height: float
 
-    angular_velocity_scale: float
+    observations: dict[str, Any]
+    schema_version: int = 2

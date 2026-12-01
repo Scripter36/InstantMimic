@@ -4,6 +4,8 @@ from typing import Any
 
 import torch
 
+from instantmimic.envs.control_pipeline import ControlPayload
+
 from .control import make_fast_muscle_runtime_spec
 
 
@@ -80,6 +82,13 @@ class FastMuscleEnvMixin:
             self._reset_seed_buffer().copy_(source)
             return True
         return restored
+
+    def set_control_payload(self, payload: ControlPayload) -> None:
+        fast_muscle = getattr(self, "fast_muscle", None)
+        if fast_muscle is None:
+            super().set_control_payload(payload)
+            return
+        fast_muscle.set_payload(payload)
 
     def get_control_runtime_spec(self):
         fast_muscle = getattr(self, "fast_muscle", None)

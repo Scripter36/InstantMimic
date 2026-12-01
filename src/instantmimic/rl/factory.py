@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from instantmimic.envs.control_pipeline import ActionScaleSnapshot
@@ -30,9 +31,6 @@ def resolve_agent_algorithm(cfg: Any) -> AgentAlgorithm:
 
 
 def resolve_agent_class_spec(cfg: Any) -> AgentClassSpec:
-    from instantmimic.rl.models.musubi_actor_critic import reject_unavailable_selectors
-
-    reject_unavailable_selectors(cfg)
     algorithm = resolve_agent_algorithm(cfg)
     from instantmimic.rl.ppo.agent import PPOAgent
     from instantmimic.rl.ppo.latent_prior import (
@@ -131,8 +129,21 @@ def build_agent_from_semantic_config(
     policy_action_scale_snapshot: ActionScaleSnapshot | None = None,
     update_torch_stream: Any | None = None,
     extra_kwargs: dict[str, Any] | None = None,
+    checkpoint_path: str | Path | None = None,
 ) -> Any:
     """Lower one semantic config exactly once, then build its typed plan."""
+    network_cls = None
+    network_kwargs = None
+    if semantic_config.env.get("command_policy_mode") == "end_to_end":
+        from instantmimic.rl.ppo.command_reuse_musubi import (
+            CommandReuseMusubiActorCritic,
+            command_reuse_network_kwargs,
+        )
+
+        network_cls = CommandReuseMusubiActorCritic
+        network_kwargs = command_reuse_network_kwargs(
+            semantic_config, runtime_spec, checkpoint_path=checkpoint_path
+        )
     return build_agent_from_spec(
         lower_agent_build_spec(semantic_config),
         class_spec,
@@ -144,4 +155,6 @@ def build_agent_from_semantic_config(
         policy_action_scale_snapshot=policy_action_scale_snapshot,
         update_torch_stream=update_torch_stream,
         extra_kwargs=extra_kwargs,
+        network_cls=network_cls,
+        network_kwargs=network_kwargs,
     )

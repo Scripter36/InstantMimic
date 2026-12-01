@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from time import perf_counter_ns
@@ -21,15 +21,18 @@ from instantmimic.envs.direct_rl_env import (
 )
 from instantmimic.rl.agent_protocol import (
     CudaGraphCapturePreparationAgent,
+    MuscleForceCacheAgent,
     ObservationNormalizationAgent,
     TrainingAgent,
 )
 from instantmimic.rl.runtime import (
     agent_observation_output_views,
     copy_agent_observation_into,
+    install_musubi_replay_payload,
 )
 from instantmimic.utils.torch_warp_capture import (
     capture_warp_graph,
+    stream_handle,
     warp_stream_from_torch,
 )
 
@@ -69,6 +72,104 @@ def _update_episode_stats_kernel(
         ep_timestep_sum[i] = 0.0
 
 
+_ROLLOUT_POST_STEP_BOOKKEEPING_SNIPPET = r"""
+#if defined(__CUDA_ARCH__)
+const int i = tid;
+int is_timeout_i = 0;
+if (i < num_envs) {
+    const bool done = (reset_buf.data[i] != 0);
+    out_dones.data[i] = done ? 1.0f : 0.0f;
+
+    const float r = rewards.data[i];
+    float r_sum = ep_reward_sum.data[i] + r;
+    float t_sum = ep_timestep_sum.data[i] + 1.0f;
+    if (done) {
+        ep_finished_reward.data[i] = ep_finished_reward.data[i] + r_sum;
+        ep_finished_timesteps.data[i] = ep_finished_timesteps.data[i] + t_sum;
+        ep_finished_count.data[i] = ep_finished_count.data[i] + 1LL;
+        r_sum = 0.0f;
+        t_sum = 0.0f;
+    }
+    ep_reward_sum.data[i] = r_sum;
+    ep_timestep_sum.data[i] = t_sum;
+
+    if (do_timeout_bootstrap != 0) {
+        const bool is_timeout = (timeout_src.data[i] != 0);
+        out_tb_mask.data[i] = is_timeout ? 1.0f : 0.0f;
+        out_tb_values.data[i] = 0.0f;
+        is_timeout_i = is_timeout ? 1 : 0;
+    }
+}
+if (do_timeout_bootstrap != 0) {
+    const unsigned int mask = __activemask();
+    if (__any_sync(mask, is_timeout_i != 0)) {
+        const int leader = __ffs(mask) - 1;
+        if ((threadIdx.x & 31) == leader) {
+            atomicOr(&out_has_timeout.data[0], 1);
+        }
+    }
+}
+#endif
+"""
+
+
+@wp.func_native(snippet=_ROLLOUT_POST_STEP_BOOKKEEPING_SNIPPET)
+def _rollout_post_step_bookkeeping_native(
+    rewards: wp.array(dtype=wp.float32),
+    reset_buf: wp.array(dtype=wp.uint8),
+    out_dones: wp.array(dtype=wp.float32),
+    ep_reward_sum: wp.array(dtype=wp.float32),
+    ep_timestep_sum: wp.array(dtype=wp.float32),
+    ep_finished_reward: wp.array(dtype=wp.float32),
+    ep_finished_timesteps: wp.array(dtype=wp.float32),
+    ep_finished_count: wp.array(dtype=wp.int64),
+    timeout_src: wp.array(dtype=wp.uint8),
+    out_tb_mask: wp.array(dtype=wp.float32),
+    out_tb_values: wp.array(dtype=wp.float32),
+    out_has_timeout: wp.array(dtype=wp.int32),
+    num_envs: int,
+    do_timeout_bootstrap: int,
+    tid: int,
+): ...
+
+
+@wp.kernel(enable_backward=False)
+def _rollout_post_step_bookkeeping_kernel(
+    rewards: wp.array(dtype=wp.float32),
+    reset_buf: wp.array(dtype=wp.uint8),
+    out_dones: wp.array(dtype=wp.float32),
+    ep_reward_sum: wp.array(dtype=wp.float32),
+    ep_timestep_sum: wp.array(dtype=wp.float32),
+    ep_finished_reward: wp.array(dtype=wp.float32),
+    ep_finished_timesteps: wp.array(dtype=wp.float32),
+    ep_finished_count: wp.array(dtype=wp.int64),
+    timeout_src: wp.array(dtype=wp.uint8),
+    out_tb_mask: wp.array(dtype=wp.float32),
+    out_tb_values: wp.array(dtype=wp.float32),
+    out_has_timeout: wp.array(dtype=wp.int32),
+    num_envs: int,
+    do_timeout_bootstrap: int,
+):
+    tid = wp.tid()
+    _rollout_post_step_bookkeeping_native(
+        rewards,
+        reset_buf,
+        out_dones,
+        ep_reward_sum,
+        ep_timestep_sum,
+        ep_finished_reward,
+        ep_finished_timesteps,
+        ep_finished_count,
+        timeout_src,
+        out_tb_mask,
+        out_tb_values,
+        out_has_timeout,
+        num_envs,
+        do_timeout_bootstrap,
+        tid,
+    )
+
+
 @dataclass(frozen=True)
 class EpisodeTotals:
     count: int
@@ -102,6 +203,21 @@ class EpisodeStatsAccumulator:
         self.finished_timesteps_wp = wp.from_torch(
             self.finished_timesteps, dtype=wp.float32
         )
+        self._dummy_has_timeout = (
+            torch.zeros(1, device=device, dtype=torch.int32)
+            if device.type == "cuda"
+            else None
+        )
+        self._dummy_has_timeout_wp = (
+            wp.from_torch(self._dummy_has_timeout, dtype=wp.int32)
+            if self._dummy_has_timeout is not None
+            else None
+        )
+        if device.type == "cuda":
+            wp.load_module(
+                module=_rollout_post_step_bookkeeping_kernel.module,
+                device=self.wp_device,
+            )
 
     def launch_update(
         self,
@@ -321,6 +437,9 @@ class RolloutRuntime:
         self._observation_normalization_agent = (
             agent if isinstance(agent, ObservationNormalizationAgent) else None
         )
+        self._muscle_force_cache_agent = (
+            agent if isinstance(agent, MuscleForceCacheAgent) else None
+        )
         self.device = device
         self.num_envs = int(num_envs)
         self.rollouts = int(rollouts)
@@ -412,6 +531,9 @@ class RolloutRuntime:
         self.rollout_step_graphs: list[Any | None] | None = (
             [None] * self.rollouts if self.use_step_rollout_graphs else None
         )
+        self._timeout_bootstrap_graphs: list[Any | None] | None = None
+        self._timeout_bootstrap_graph_key: tuple[Any, ...] | None = None
+        self._timeout_bootstrap_graph_pool: Any | None = None
         self.wp_stream = None
         self.torch_stream = None
         self._setup_graph_streams(rl_torch_stream)
@@ -457,13 +579,44 @@ class RolloutRuntime:
         self.timing.log_env_step_timing_marker(iterations, num_envs=self.num_envs)
 
     def invalidate_graphs(self) -> None:
+        has_captured_graphs = (
+            self.rollout_graph is not None
+            or getattr(self, "_timeout_bootstrap_graphs", None) is not None
+            or (
+                self.rollout_step_graphs is not None
+                and any(g is not None for g in self.rollout_step_graphs)
+            )
+        )
+        device = getattr(self, "device", None)
+        torch_stream = getattr(self, "torch_stream", None)
+        if (
+            has_captured_graphs
+            and device is not None
+            and device.type == "cuda"
+            and isinstance(torch_stream, torch.cuda.Stream)
+        ):
+            torch_stream.synchronize()
         self.rollout_graph = None
         self._rollout_step_io_cache = [None] * self.rollouts
         if self.rollout_step_graphs is not None:
             for graph_idx in range(len(self.rollout_step_graphs)):
                 self.rollout_step_graphs[graph_idx] = None
+        self._timeout_bootstrap_graphs = None
+        self._timeout_bootstrap_graph_key = None
+        self._timeout_bootstrap_graph_pool = None
+        invalidate_agent_tb = getattr(
+            getattr(self, "agent", None), "invalidate_timeout_bootstrap_graphs", None
+        )
+        if callable(invalidate_agent_tb):
+            invalidate_agent_tb()
+        cache_agent = getattr(self, "_muscle_force_cache_agent", None)
+        if cache_agent is not None:
+            cache_agent.mark_muscle_dynamics_lbs_rollout_force_cache_stale()
 
     def prewarm(self) -> None:
+        cache_agent = getattr(self, "_muscle_force_cache_agent", None)
+        if cache_agent is not None:
+            cache_agent.mark_muscle_dynamics_lbs_rollout_force_cache_stale()
         context = (
             external_step_capture_window(self.env_raw)
             if self.external_step_capture_window_enabled
@@ -473,6 +626,9 @@ class RolloutRuntime:
             self._rollout_body(prewarm_only=True)
 
     def collect(self) -> None:
+        cache_agent = getattr(self, "_muscle_force_cache_agent", None)
+        if cache_agent is not None:
+            cache_agent.mark_muscle_dynamics_lbs_rollout_force_cache_stale()
         context = (
             external_step_capture_window(self.env_raw)
             if self.external_step_capture_window_enabled
@@ -480,6 +636,8 @@ class RolloutRuntime:
         )
         with context:
             self._rollout_body()
+        if cache_agent is not None:
+            cache_agent.mark_muscle_dynamics_lbs_rollout_force_cache_available()
         self._mark_musclenn_rollout_collected()
 
     def _prepare_external_step_capture_window(self) -> None:
@@ -495,11 +653,6 @@ class RolloutRuntime:
         finalize = getattr(self.env_raw, "finalize_step_capture_window", None)
         if callable(finalize):
             finalize()
-
-    def _nvtx_range(self, name: str):
-        if not self.detailed_nsys_nvtx:
-            return nullcontext()
-        return torch.cuda.nvtx.range(name)
 
     def _rollout_actions_for_step(self, step: int) -> Any:
         adaptive_level_ids = getattr(self, "adaptive_sampling_level_ids", None)
@@ -534,6 +687,7 @@ class RolloutRuntime:
             assert callable(self._clear_initial_state_pending)
             self._clear_initial_state_pending()
         self.agent.act_into(step)
+        install_musubi_replay_payload(self.agent, self.env_raw)
         return self._resolve_rollout_action_binding(step)
 
     def _resolve_rollout_action_binding(self, step: int) -> torch.Tensor:
@@ -584,10 +738,15 @@ class RolloutRuntime:
             self._rollout_actions_for_step(step)
         self._prepare_train_full_video_step(step)
         with self._nvtx_range("rollout_env_step"):
-            outputs, extras = self.env_raw.step_with_io(
+            outputs, _ = self.env_raw.step_with_io(
                 self._cached_rollout_step_io(step),
                 use_cuda_graph=False,
             )
+            if self._try_run_fused_post_step_bookkeeping(
+                step=step,
+                outputs=outputs,
+            ):
+                return
             self.buf.dones[step, :, 0].copy_(self.env_raw.reset_buf)
             self._copy_terminal_observation(step)
             self._update_observation_normalization(self.buf.obs[step + 1])
@@ -602,6 +761,387 @@ class RolloutRuntime:
                 dones=self.env_raw.reset_buf,
                 num_envs=self.num_envs,
             )
+
+    @staticmethod
+    def _tensor_binding_key(tensor: Any) -> tuple[Any, ...] | None:
+        if not isinstance(tensor, torch.Tensor):
+            return None
+        return (
+            int(tensor.data_ptr()),
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            tensor.dtype,
+        )
+
+    def _fused_timeout_bootstrap_binding_key(
+        self,
+        *,
+        wp_stream: Any,
+        terminal_obs: Any,
+        terminal_policy_obs: torch.Tensor | None,
+        terminal_bootstrap: torch.Tensor | None,
+    ) -> tuple[Any, ...]:
+        obs_key: tuple[Any, ...]
+        if terminal_bootstrap is not None and isinstance(terminal_obs, Mapping):
+            obs_key = (
+                "asymmetric",
+                self._tensor_binding_key(terminal_bootstrap),
+                self._tensor_binding_key(terminal_obs.get("policy")),
+                self._tensor_binding_key(terminal_obs.get("critic")),
+            )
+        else:
+            obs_key = (
+                "policy",
+                self._tensor_binding_key(terminal_policy_obs),
+            )
+        return (
+            stream_handle(wp_stream),
+            int(self.agent._timeout_bootstrap_any_flag.data_ptr()),
+            int(self.agent._timeout_bootstrap_values.data_ptr()),
+            int(self.agent._timeout_bootstrap_mask.data_ptr()),
+            int(self.agent._timeout_bootstrap_dropped.data_ptr()),
+            obs_key,
+        )
+
+    @torch.no_grad()
+    def _run_fused_timeout_bootstrap_body(
+        self,
+        *,
+        step: int,
+        terminal_obs: Any,
+        terminal_policy_obs: torch.Tensor | None,
+        terminal_bootstrap: torch.Tensor | None,
+    ) -> None:
+        # Reset the shared flag inside the rare timeout branch so the
+        # multi-block bookkeeping kernel needs zero memset on non-timeout steps.
+        self.agent._timeout_bootstrap_any_flag.zero_()
+        bootstrap_obs = terminal_policy_obs
+        if terminal_bootstrap is not None and isinstance(terminal_obs, Mapping):
+            copy_agent_observation_into(
+                agent=self.agent,
+                observations=terminal_obs,
+                destination=terminal_bootstrap,
+            )
+            bootstrap_obs = terminal_bootstrap
+        assert isinstance(bootstrap_obs, torch.Tensor)
+        self.agent.bootstrap_values_into(
+            bootstrap_obs,
+            out_values=self.agent._timeout_bootstrap_values[step],
+        )
+        self.agent._keep_timeout_bootstrap_values(step)
+
+    @torch.no_grad()
+    def prepare_timeout_bootstrap_graphs(
+        self,
+        *,
+        wp_stream: Any | None = None,
+        steps: Sequence[int] | None = None,
+    ) -> bool:
+        """Pre-capture timeout-bootstrap conditional child graphs in a private Torch pool.
+
+        Passing a PyTorch-allocating callable directly to ``wp.capture_if``
+        captures under Warp's internal conditional body capture ID, which
+        PyTorch's ``CUDACachingAllocator`` does not track; temporaries then
+        allocate from and return to global pool ``(0, 0)``, corrupting live
+        tensors on later replay. Pre-capturing each branch with
+        ``capture_warp_graph`` isolates temporaries in a private pool retained
+        for the lifetime of the enclosing rollout graph(s).
+        """
+        if not self.time_limit_bootstrap or self.device.type != "cuda":
+            return False
+        target_wp_stream = self.wp_stream if wp_stream is None else wp_stream
+        if (
+            target_wp_stream is None
+            or stream_handle(target_wp_stream) == 0
+            or torch.cuda.is_current_stream_capturing()
+            or not wp.is_conditional_graph_supported()
+        ):
+            return False
+
+        terminal_obs = getattr(self.env_raw, "terminal_obs_buf", None)
+        terminal_policy_obs = (
+            terminal_obs.get("policy") if isinstance(terminal_obs, Mapping) else None
+        )
+        terminal_bootstrap = getattr(self, "_terminal_bootstrap_observations", None)
+        supports_fused_tb = getattr(
+            self.agent, "_supports_fused_captured_timeout_bootstrap", None
+        )
+        stats = getattr(self, "stats", None)
+        can_use_fused = bool(
+            "_try_run_fused_post_step_bookkeeping" not in self.__dict__
+            and callable(supports_fused_tb)
+            and bool(supports_fused_tb())
+            and type(stats) is EpisodeStatsAccumulator
+            and "launch_update" not in stats.__dict__
+            and getattr(stats, "_dummy_has_timeout_wp", None) is not None
+            and getattr(self, "train_full_video_capture_step", None) is None
+            and not callable(getattr(self.agent, "observe_transition", None))
+            and not isinstance(getattr(self.buf, "terminal_obs", None), torch.Tensor)
+            and not callable(getattr(self.agent, "store_terminated_mask", None))
+            and (
+                (
+                    terminal_bootstrap is None
+                    and isinstance(terminal_policy_obs, torch.Tensor)
+                )
+                or (
+                    terminal_bootstrap is not None and isinstance(terminal_obs, Mapping)
+                )
+            )
+        )
+        if not can_use_fused:
+            prepare_agent_tb = getattr(
+                self.agent, "prepare_timeout_bootstrap_graphs", None
+            )
+            bootstrap_obs = (
+                terminal_bootstrap
+                if terminal_bootstrap is not None and isinstance(terminal_obs, Mapping)
+                else terminal_policy_obs
+            )
+            if callable(prepare_agent_tb) and isinstance(bootstrap_obs, torch.Tensor):
+                return bool(
+                    prepare_agent_tb(
+                        bootstrap_obs,
+                        wp_stream=target_wp_stream,
+                        steps=steps,
+                    )
+                )
+            return False
+
+        target_steps = (
+            range(self.rollouts) if steps is None else tuple(int(s) for s in steps)
+        )
+        key = self._fused_timeout_bootstrap_binding_key(
+            wp_stream=target_wp_stream,
+            terminal_obs=terminal_obs,
+            terminal_policy_obs=terminal_policy_obs,
+            terminal_bootstrap=terminal_bootstrap,
+        )
+        graphs = self._timeout_bootstrap_graphs
+        pool = self._timeout_bootstrap_graph_pool
+        if self._timeout_bootstrap_graph_key != key or graphs is None:
+            graphs = [None] * self.rollouts
+            pool = torch.cuda.graphs.graph_pool_handle()
+            self._timeout_bootstrap_graphs = graphs
+            self._timeout_bootstrap_graph_key = key
+            self._timeout_bootstrap_graph_pool = pool
+        elif all(graphs[step] is not None for step in target_steps):
+            return True
+
+        existing_torch_stream = getattr(target_wp_stream, "_torch_stream", None)
+        torch_stream = (
+            existing_torch_stream
+            if isinstance(existing_torch_stream, torch.cuda.Stream)
+            and stream_handle(existing_torch_stream) == stream_handle(target_wp_stream)
+            and str(existing_torch_stream.device) == str(target_wp_stream.device)
+            else wp.stream_to_torch(target_wp_stream)
+        )
+        with wp.ScopedStream(target_wp_stream, sync_enter=False, sync_exit=False):
+            with torch.cuda.stream(torch_stream):
+                for step in target_steps:
+                    if graphs[step] is not None:
+                        continue
+                    with capture_warp_graph(
+                        stream=target_wp_stream, pool=pool
+                    ) as capture:
+                        self._run_fused_timeout_bootstrap_body(
+                            step=step,
+                            terminal_obs=terminal_obs,
+                            terminal_policy_obs=terminal_policy_obs,
+                            terminal_bootstrap=terminal_bootstrap,
+                        )
+                    graphs[step] = capture.graph
+                    del capture
+        return True
+
+    def _get_prepared_timeout_bootstrap_graph(
+        self,
+        *,
+        step: int,
+        wp_stream: Any,
+        terminal_obs: Any,
+        terminal_policy_obs: torch.Tensor | None,
+        terminal_bootstrap: torch.Tensor | None,
+    ) -> Any | None:
+        graphs = getattr(self, "_timeout_bootstrap_graphs", None)
+        if (
+            graphs is None
+            or step < 0
+            or step >= len(graphs)
+            or graphs[step] is None
+            or getattr(self, "_timeout_bootstrap_graph_key", None)
+            != self._fused_timeout_bootstrap_binding_key(
+                wp_stream=wp_stream,
+                terminal_obs=terminal_obs,
+                terminal_policy_obs=terminal_policy_obs,
+                terminal_bootstrap=terminal_bootstrap,
+            )
+        ):
+            return None
+        return graphs[step]
+
+    def _try_run_fused_post_step_bookkeeping(
+        self,
+        *,
+        step: int,
+        outputs: StepOutputs,
+    ) -> bool:
+        """Fuse dones copy, episode stats, and timeout-bootstrap mask prep into 1 kernel.
+
+        Also keeps episode stats ahead of the conditional graph barrier
+        (``wp.capture_if``) so no kernel stalls behind ``set_conditional_if_handle``,
+        and defers asymmetric terminal-obs copy inside the timeout branch.
+        """
+        device = getattr(self, "device", None)
+        stats = getattr(self, "stats", None)
+        if (
+            device is None
+            or device.type != "cuda"
+            or type(stats) is not EpisodeStatsAccumulator
+            or "launch_update" in stats.__dict__
+            or getattr(stats, "_dummy_has_timeout_wp", None) is None
+            or getattr(self, "train_full_video_capture_step", None) is not None
+            or callable(getattr(self.agent, "observe_transition", None))
+            or isinstance(getattr(self.buf, "terminal_obs", None), torch.Tensor)
+            or callable(getattr(self.agent, "store_terminated_mask", None))
+        ):
+            return False
+        reset_buf = getattr(self.env_raw, "reset_buf", None)
+        dones_step = self.buf.dones[step, :, 0]
+        rewards_step = outputs.rewards
+        if (
+            not isinstance(reset_buf, torch.Tensor)
+            or reset_buf.dtype != torch.bool
+            or not reset_buf.is_cuda
+            or not reset_buf.is_contiguous()
+            or reset_buf.numel() != self.num_envs
+            or dones_step.dtype != torch.float32
+            or not dones_step.is_cuda
+            or not dones_step.is_contiguous()
+            or not isinstance(rewards_step, torch.Tensor)
+            or rewards_step.dtype != torch.float32
+            or not rewards_step.is_cuda
+            or not rewards_step.is_contiguous()
+            or rewards_step.numel() != self.num_envs
+            or self.stats._dummy_has_timeout_wp is None
+        ):
+            return False
+
+        wp_stream = warp_stream_from_torch(torch.cuda.current_stream(self.device))
+        do_timeout_bootstrap = 0
+        timeout_src: torch.Tensor | None = None
+        terminal_obs: Any = None
+        terminal_policy_obs: torch.Tensor | None = None
+        terminal_bootstrap: torch.Tensor | None = None
+
+        if self.time_limit_bootstrap:
+            supports_fused_tb = getattr(
+                self.agent, "_supports_fused_captured_timeout_bootstrap", None
+            )
+            if (
+                not callable(supports_fused_tb)
+                or not bool(supports_fused_tb())
+                or not torch.cuda.is_current_stream_capturing()
+                or wp_stream.device.captures.get(wp_stream) is None
+                or not wp.is_conditional_graph_supported()
+            ):
+                return False
+            timeout_src = _resolve_time_limit_bootstrap_mask(
+                self.env_raw, fallback_time_outs=None
+            )
+            terminal_obs = getattr(self.env_raw, "terminal_obs_buf", None)
+            terminal_policy_obs = (
+                terminal_obs.get("policy")
+                if isinstance(terminal_obs, Mapping)
+                else None
+            )
+            terminal_bootstrap = getattr(self, "_terminal_bootstrap_observations", None)
+            if (
+                not isinstance(timeout_src, torch.Tensor)
+                or timeout_src.dtype != torch.bool
+                or not timeout_src.is_cuda
+                or not timeout_src.is_contiguous()
+                or timeout_src.numel() != self.num_envs
+                or (
+                    terminal_bootstrap is None
+                    and not isinstance(terminal_policy_obs, torch.Tensor)
+                )
+                or (
+                    terminal_bootstrap is not None
+                    and not isinstance(terminal_obs, Mapping)
+                )
+            ):
+                return False
+            do_timeout_bootstrap = 1
+
+        self._update_observation_normalization(self.buf.obs[step + 1])
+
+        reset_u8_wp = wp.from_torch(
+            reset_buf.reshape(-1).view(torch.uint8), dtype=wp.uint8
+        )
+        dones_wp = wp.from_torch(dones_step.reshape(-1), dtype=wp.float32)
+        rewards_wp = wp.from_torch(rewards_step.reshape(-1), dtype=wp.float32)
+        if do_timeout_bootstrap:
+            assert timeout_src is not None
+            timeout_u8_wp = wp.from_torch(
+                timeout_src.reshape(-1).view(torch.uint8), dtype=wp.uint8
+            )
+            out_tb_mask_wp = self.agent._timeout_bootstrap_mask_step_wp[step]
+            out_tb_values_wp = self.agent._timeout_bootstrap_values_step_wp[step]
+            out_has_timeout_wp = self.agent._timeout_bootstrap_any_flag_wp
+        else:
+            timeout_u8_wp = reset_u8_wp
+            out_tb_mask_wp = dones_wp
+            out_tb_values_wp = dones_wp
+            out_has_timeout_wp = self.stats._dummy_has_timeout_wp
+
+        with self._nvtx_range("rollout_post_step_bookkeeping"):
+            wp.launch(
+                _rollout_post_step_bookkeeping_kernel,
+                dim=self.num_envs,
+                inputs=[
+                    rewards_wp,
+                    reset_u8_wp,
+                    dones_wp,
+                    self.stats.reward_sum_wp,
+                    self.stats.timestep_sum_wp,
+                    self.stats.finished_reward_wp,
+                    self.stats.finished_timesteps_wp,
+                    self.stats.finished_count_wp,
+                    timeout_u8_wp,
+                    out_tb_mask_wp,
+                    out_tb_values_wp,
+                    out_has_timeout_wp,
+                    self.num_envs,
+                    do_timeout_bootstrap,
+                ],
+                block_dim=256,
+                device=wp_stream.device,
+                stream=wp_stream,
+            )
+
+        if do_timeout_bootstrap:
+            with self._nvtx_range("rollout_time_limit_bootstrap"):
+                child_graph = self._get_prepared_timeout_bootstrap_graph(
+                    step=step,
+                    wp_stream=wp_stream,
+                    terminal_obs=terminal_obs,
+                    terminal_policy_obs=terminal_policy_obs,
+                    terminal_bootstrap=terminal_bootstrap,
+                )
+                if child_graph is not None:
+                    wp.capture_if(
+                        self.agent._timeout_bootstrap_any_flag_wp,
+                        on_true=child_graph,
+                        stream=wp_stream,
+                    )
+                else:
+                    self._run_fused_timeout_bootstrap_body(
+                        step=step,
+                        terminal_obs=terminal_obs,
+                        terminal_policy_obs=terminal_policy_obs,
+                        terminal_bootstrap=terminal_bootstrap,
+                    )
+        return True
 
     def _nvtx_range(self, name: str):
         """A range only when the run asked for detailed NVTX.
@@ -675,8 +1215,22 @@ class RolloutRuntime:
         captured_any_step_graph = False
         if not prewarm_only:
             self.timing.record_rollout_start(self.torch_stream)
+        tb_flag = getattr(self.agent, "_timeout_bootstrap_any_flag", None)
+        if isinstance(tb_flag, torch.Tensor):
+            with torch.cuda.stream(self.torch_stream):
+                tb_flag.zero_()
         with wp.ScopedStream(self.wp_stream, sync_enter=False, sync_exit=False):
             with torch.cuda.stream(self.torch_stream):
+                missing_steps = [
+                    step
+                    for step in range(self.rollouts)
+                    if self.rollout_step_graphs[step] is None
+                ]
+                if missing_steps:
+                    self.prepare_timeout_bootstrap_graphs(
+                        wp_stream=self.wp_stream,
+                        steps=missing_steps,
+                    )
                 for step in range(self.rollouts):
                     step_range_name = f"rollout_step_graph_{step}"
                     step_graph = self.rollout_step_graphs[step]
@@ -706,8 +1260,13 @@ class RolloutRuntime:
         assert self.wp_stream is not None
         assert self.torch_stream is not None
         self.torch_stream.wait_stream(torch.cuda.current_stream(self.device))
+        tb_flag = getattr(self.agent, "_timeout_bootstrap_any_flag", None)
+        if isinstance(tb_flag, torch.Tensor):
+            with torch.cuda.stream(self.torch_stream):
+                tb_flag.zero_()
         with wp.ScopedStream(self.wp_stream, sync_enter=False, sync_exit=False):
             with torch.cuda.stream(self.torch_stream):
+                self.prepare_timeout_bootstrap_graphs(wp_stream=self.wp_stream)
                 with torch.cuda.nvtx.range("capture_rollout_graph"):
                     with capture_warp_graph(stream=self.wp_stream) as capture:
                         for step in range(self.rollouts):
@@ -739,7 +1298,11 @@ class RolloutRuntime:
         torch.cuda.current_stream(self.device).wait_stream(self.torch_stream)
 
     def _run_eager_rollout(self) -> None:
-        current_stream = torch.cuda.current_stream(self.device)
+        current_stream = (
+            torch.cuda.current_stream(self.device)
+            if self.device.type == "cuda"
+            else None
+        )
         self.timing.record_rollout_start(current_stream)
         with torch.cuda.nvtx.range("rollout_eager"):
             for step in range(self.rollouts):
@@ -764,12 +1327,12 @@ class RolloutRuntime:
         *,
         step: int,
         rollout_actions: Any,
-        current_stream: torch.cuda.Stream,
+        current_stream: torch.cuda.Stream | None,
     ) -> None:
         env_step_timing_token = self.timing.record_env_step_start(current_stream)
         self._prepare_train_full_video_step(step)
         with self._nvtx_range("rollout_env_step"):
-            outputs, extras = self.env_raw.step_with_io(
+            outputs, _ = self.env_raw.step_with_io(
                 self._make_step_io(step, rollout_actions),
                 use_cuda_graph=self.rollout_env_use_cuda_graph,
             )

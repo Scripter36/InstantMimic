@@ -36,6 +36,7 @@ from .bindings import (
 from .config_models import (
     MassActionSettings,
     MassPosePolicyOutputSettings,
+    MusubiActionSettings,
 )
 from .constants import (
     VALID_ACTION_MODES,
@@ -304,6 +305,7 @@ class FastMuscleController(
         if current is not None:
             raise RuntimeError("FastMuscle execution operations are already bound.")
         object.__setattr__(self, "_execution_bindings", bindings)
+        self._host_writes_xfrc_applied = bindings.writes_xfrc_applied
 
     def bind_dof_roles(self, roles: ModelDofRoles) -> None:
         """Validate the task's coordinate roles against the controller's.
@@ -744,6 +746,8 @@ class FastMuscleController(
 
     @property
     def muscle_geometry_observation_dim(self) -> int:
+        if self._action_mode == "musubi":
+            return self.helper_obs_context_dim
         if self._uses_mass_coordinator and self.settings.observations.muscle_geometry:
             return self._geometry_context_dim()
         return 0
@@ -753,9 +757,11 @@ class FastMuscleController(
         target: torch.Tensor,
         offset: int,
     ) -> int:
-        """Append the body kinematics used by the ordinary MASS policy."""
+        """Append the body kinematics used by the policy or the muscle layer."""
         if self.muscle_geometry_observation_dim == 0:
             return offset
+        if self._action_mode == "musubi":
+            return self._write_muscle_layer_context_block(target, offset)
         return self._write_geometry_context_block(target, offset)
 
     def get_muscle_geometry_observation(self) -> torch.Tensor | None:
@@ -764,7 +770,7 @@ class FastMuscleController(
         target = self._muscle_geometry_observation_buffer
         if target is None:
             raise RuntimeError("Muscle geometry observations are not finalized")
-        self._write_geometry_context_block(target, 0)
+        self.write_muscle_geometry_observation(target, 0)
         return target
 
     def _resolve_musclenn_substep_sampling_mode(self) -> str:
@@ -833,6 +839,11 @@ class FastMuscleController(
             include_prev_actions = getattr(self, "_prev_action_obs", None) is not None
         if not bool(include_prev_actions):
             return 0
+        if (
+            self._action_mode == "musubi"
+            and self.settings.observations.previous_action == "activation_state"
+        ):
+            return int(self.muscle_count)
         return int(self._policy_action_dim)
 
     @property
@@ -851,7 +862,7 @@ class FastMuscleController(
 
     @property
     def _policy_outputs_torque(self) -> bool:
-        return self._action_mode == "torque" or bool(
+        return self._action_mode in {"torque", "musubi"} or bool(
             self._uses_mass_coordinator and not self._uses_mass_pose_coordinator
         )
 
@@ -981,7 +992,11 @@ class FastMuscleController(
         self._activation_vis_enabled = visualization.enabled
         self._character_render_mode = self.settings.character_render_mode
         self._tendon_visualizer: Any | None = None
-        self._activation_clamp_enabled = 1.0
+        self._activation_clamp_enabled = (
+            float(action.activation.clamp_in_env)
+            if isinstance(action, MusubiActionSettings)
+            else 1.0
+        )
 
         low_color = np.asarray(visualization.color_low, dtype=np.float64).reshape(-1)
         high_color = np.asarray(visualization.color_high, dtype=np.float64).reshape(-1)
@@ -1203,6 +1218,9 @@ class FastMuscleController(
         with startup_profiler.phase("auto_torque_action_scale"):
             self._initialize_auto_torque_action_scale_from_rest_bounds()
             self._refresh_musclenn_sparse_scale()
+        if self._action_mode == "musubi":
+            self._initialize_musubi_substep_replay_state()
+            self._initialize_adaptive_torque_scale_state()
         object.__setattr__(self, "_runtime_state_finalized", True)
         startup_profiler.log_summary(
             logger=logger,

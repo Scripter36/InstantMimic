@@ -5,6 +5,7 @@ from config_fixtures import valid_config
 
 from instantmimic.config.loader import load_semantic_config
 from instantmimic.config.validation import ConfigSchemaError
+from instantmimic.rl.build_specs import lower_agent_build_spec
 
 
 @pytest.mark.parametrize("field", ["curriculum", "unsupported_extension"])
@@ -128,3 +129,28 @@ def test_clip_failure_inline_execution_is_allowed_without_an_env_graph():
     semantic = load_semantic_config(cfg)
 
     assert semantic.trainer.clip_failure_benchmark.execution == "inline"
+
+
+def test_invalid_musubi_action_reports_a_schema_error():
+    cfg = valid_config()
+    cfg["env"]["action"] = {"type": "musubi", "unsupported_musubi_key": True}
+
+    with pytest.raises(ConfigSchemaError, match=r"^env\.action: "):
+        load_semantic_config(cfg)
+
+
+def test_null_activation_bounds_are_accepted_outside_musubi():
+    cfg = valid_config()
+    cfg["agent"]["activation_bounds"] = None
+
+    lower_agent_build_spec(load_semantic_config(cfg))
+
+
+def test_activation_bounds_outside_musubi_are_rejected():
+    cfg = valid_config()
+    cfg["agent"]["activation_bounds"] = {"weight": 1.0, "tolerance_bounds": [0.0, 0.0]}
+
+    with pytest.raises(
+        ConfigSchemaError, match=r"^agent\.activation_bounds: requires env\.action"
+    ):
+        load_semantic_config(cfg)

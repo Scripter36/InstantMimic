@@ -5,6 +5,7 @@ schema_version: 1
 seed: -1
 task: SNU-Imitation-v0
 env:
+  schema_version: 2
   sim:
     mjcf_path: data/humanoid/mjcf/humanoid_amass.xml
     hz: 120
@@ -32,13 +33,6 @@ env:
     space: 28
     scale: 1.0
     use_reference: false
-  observations:
-    include_root_target: false
-    joint_pose: 6d
-    future_mode: phc_v6
-    future_frames: 1
-    future_frame_step: 1
-    previous_action: null
   motion:
     source: ''
     cache_directory: motion_cache/gmr_humanoid
@@ -63,8 +57,9 @@ env:
       RightForeArm: right_lower_arm
       LeftArm: left_upper_arm
       LeftForeArm: left_lower_arm
+    velocity_source: derive
     loop:
-      velocity_extrapolate: false
+      kind: auto
       velocity_from_first_frame: false
       smooth: false
       blend_frames: 30

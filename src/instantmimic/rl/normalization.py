@@ -137,15 +137,17 @@ class RunningStandardScaler(nn.Module):
                 return
             x = x[..., self.frozen_prefix_dim :]
         if x.dim() == 3:
+            input_var, input_mean = torch.var_mean(x, dim=(0, 1), unbiased=False)
             self._parallel_variance(
-                torch.mean(x, dim=(0, 1)),
-                torch.var(x, dim=(0, 1), unbiased=False),
+                input_mean,
+                input_var,
                 x.shape[0] * x.shape[1],
             )
             return
+        input_var, input_mean = torch.var_mean(x, dim=0, unbiased=False)
         self._parallel_variance(
-            torch.mean(x, dim=0),
-            torch.var(x, dim=0, unbiased=False),
+            input_mean,
+            input_var,
             x.shape[0],
         )
 
@@ -200,8 +202,18 @@ class RunningStandardScaler(nn.Module):
                 min=-self.clip_threshold,
                 max=self.clip_threshold,
             )
-        out.copy_(x)
-        out.sub_(running_mean)
+        if out.dtype != x.dtype:
+            # Keep normalization and clamping in IEEE float32 before a single
+            # fused cast to the destination dtype (e.g. bfloat16 for autocast).
+            out.copy_(
+                torch.clamp(
+                    (x - running_mean) / (running_std + self.epsilon),
+                    min=-self.clip_threshold,
+                    max=self.clip_threshold,
+                )
+            )
+            return out
+        torch.sub(x, running_mean, out=out)
         out.div_(running_std + self.epsilon)
         out.clamp_(-self.clip_threshold, self.clip_threshold)
         return out

@@ -37,6 +37,7 @@ from instantmimic.muscle.muscle_qfrc_projector import (
     eval_lbs_muscle_sparse_moment_atomic_kernel,
     eval_lbs_muscle_sparse_moment_kernel,
     eval_muscle_force_magnitude_kernel,
+    eval_muscle_force_velocity_magnitude_kernel,
     eval_muscle_force_velocity_state_kernel,
     eval_muscle_lbs_qfrc_kernel,
     eval_muscle_lbs_qfrc_pair_vec4_native_tiled_partials_kernel,
@@ -54,6 +55,8 @@ from instantmimic.muscle.parsing.mjcf import (
     file_signature,
 )
 from instantmimic.muscle.runtime_specs import (
+    MuscleActivationRuntimeSpec,
+    MuscleActorRuntimeSpec,
     MuscleDimensionsSpec,
     MuscleLayerRuntimeSpec,
     MuscleMechanicsRuntimeSpec,
@@ -67,6 +70,8 @@ from instantmimic.muscle.waypoint_wrap import (
     path_lengths_kernel,
 )
 from instantmimic.utils.startup_profiler import startup_nvtx_wrapped
+
+from .config_models import MusubiActionSettings
 
 logger = logging.getLogger(__name__)
 
@@ -852,40 +857,57 @@ class FastMuscleDynamicsMixin:
         activation: torch.Tensor,
         *,
         include_active: float,
+        include_passive: float | None = None,
     ) -> None:
         self._refresh_waypoint_sparse_moment()
-        wp.launch(
-            eval_muscle_force_velocity_state_kernel,
-            dim=(self.num_envs, self.muscle_count),
-            inputs=[
-                wp.from_torch(self.transformed_waypoints, dtype=wp.vec3),
-                wp.from_torch(self.muscle_waypoint_start_i32, dtype=wp.int32),
-                self._muscle_params_wp,
-                self._muscle_rest_length_wp,
-                self._muscle_force_velocity_length_scale_wp,
-                wp.from_torch(activation, dtype=wp.float32),
-                self.mjw_data.qvel,
-                self._muscle_sparse_moment_wp,
-                self._muscle_dof_offsets_i32_wp,
-                self._muscle_dof_torque_idx_i32_wp,
-                int(self._root_dof_count),
-                float(self.settings.muscle.force_scale),
-                float(self._muscle_length_norm_min),
-                float(self._muscle_length_norm_max),
-                float(self.settings.muscle.force_velocity.vmax),
-                float(self.settings.muscle.force_velocity.fvmax),
-                float(self._activation_clamp_enabled),
-                float(include_active),
-                self._muscle_active_force_model_params,
-            ],
-            outputs=[
-                self._muscle_length_wp,
-                self._muscle_force_velocity_effective_activation_wp,
-                self._muscle_length_velocity_wp,
-                self._muscle_force_velocity_multiplier_wp,
-                self._muscle_force_velocity_slope_wp,
-            ],
-        )
+        dim = (self.num_envs, self.muscle_count)
+        inputs = [
+            wp.from_torch(self.transformed_waypoints, dtype=wp.vec3),
+            wp.from_torch(self.muscle_waypoint_start_i32, dtype=wp.int32),
+            self._muscle_params_wp,
+            self._muscle_rest_length_wp,
+            self._muscle_force_velocity_length_scale_wp,
+            wp.from_torch(activation, dtype=wp.float32),
+            self.mjw_data.qvel,
+            self._muscle_sparse_moment_wp,
+            self._muscle_dof_offsets_i32_wp,
+            self._muscle_dof_torque_idx_i32_wp,
+            int(self._root_dof_count),
+            float(self.settings.muscle.force_scale),
+            float(self._muscle_length_norm_min),
+            float(self._muscle_length_norm_max),
+            float(self.settings.muscle.force_velocity.vmax),
+            float(self.settings.muscle.force_velocity.fvmax),
+            float(self._activation_clamp_enabled),
+            float(include_active),
+            self._muscle_active_force_model_params,
+        ]
+        state = [
+            self._muscle_length_wp,
+            self._muscle_force_velocity_effective_activation_wp,
+            self._muscle_length_velocity_wp,
+            self._muscle_force_velocity_multiplier_wp,
+            self._muscle_force_velocity_slope_wp,
+        ]
+        if include_passive is None:
+            wp.launch(
+                eval_muscle_force_velocity_state_kernel,
+                dim=dim,
+                inputs=inputs,
+                outputs=state,
+            )
+        else:
+            wp.launch(
+                eval_muscle_force_velocity_magnitude_kernel,
+                dim=dim,
+                inputs=[
+                    *inputs,
+                    *state,
+                    float(include_passive),
+                    self._muscle_passive_force_model_params,
+                ],
+                outputs=[self._muscle_force_magnitude_wp],
+            )
 
     def _clear_muscle_force_velocity_implicit_derivative_state(self) -> None:
         if not self.settings.muscle.force_velocity.implicit:
@@ -909,6 +931,25 @@ class FastMuscleDynamicsMixin:
         )
 
     @startup_nvtx_wrapped("fast_muscle:initialize_muscle_dynamics_helper_state")
+    def get_musubi_actor_runtime_spec(self) -> MuscleActorRuntimeSpec:
+        action = self.settings.action
+        assert isinstance(action, MusubiActionSettings)
+        spec = self._muscle_dynamics_helper_spec
+        assert spec is not None
+        activation = action.activation
+        return MuscleActorRuntimeSpec(
+            layer=spec,
+            action_dim=self.policy_action_dim,
+            activation=MuscleActivationRuntimeSpec(
+                activation.function,
+                activation.bias,
+                activation.sigmoid_gain,
+                clamp_in_env=activation.clamp_in_env,
+            ),
+            clip_action=action.bounds.actor_clip,
+            state_dependent_scale=action.state_dependent_scale,
+        )
+
     def _initialize_muscle_dynamics_helper_state(self) -> None:
         self._muscle_dynamics_helper = None
         self._muscle_dynamics_helper_spec = None
@@ -917,11 +958,18 @@ class FastMuscleDynamicsMixin:
             and getattr(self, "_torque_action_scale_auto_from_rest_bounds", False)
         )
         if not (
-            transient_auto_scale_helper or self._env_native_tile_projection_requested()
+            self._action_mode == "musubi"
+            or transient_auto_scale_helper
+            or self._env_native_tile_projection_requested()
         ):
             return
         self._muscle_dynamics_helper_spec = self._build_muscle_helper_runtime_spec(
-            obs_context_dim=int(self.helper_obs_context_dim)
+            obs_context_dim=int(self.helper_obs_context_dim),
+            include_passive_force_in_output=(
+                self.settings.muscle.passive_force.actor
+                if self._action_mode == "musubi"
+                else None
+            ),
         )
         if not transient_auto_scale_helper:
             self._ensure_muscle_dynamics_helper()
@@ -945,7 +993,14 @@ class FastMuscleDynamicsMixin:
         return helper
 
     def _uses_generic_activation_qfrc_projection(self) -> bool:
-        return bool(self._policy_outputs_activation or self._uses_mass_coordinator)
+        return bool(
+            self._policy_outputs_activation
+            or self._uses_mass_coordinator
+            or (
+                getattr(self, "_action_mode", None) == "musubi"
+                and not self._has_masked_torque_dofs
+            )
+        )
 
     def _env_native_tile_projection_requested(self) -> bool:
         settings = getattr(self, "settings", None)
@@ -1007,33 +1062,36 @@ class FastMuscleDynamicsMixin:
         include_active: float,
         include_passive: float,
         require_muscle_state: bool = False,
+        residual_action: torch.Tensor | None = None,
     ) -> bool:
         if not bool(getattr(self, "_env_native_tile_projection_ready", False)):
             return False
-        if require_muscle_state:
+        if require_muscle_state or (
+            residual_action is not None and self.settings.muscle.force_velocity.enabled
+        ):
             return False
         if float(include_active) != 1.0 or float(include_passive) not in (0.0, 1.0):
             return False
         helper = self._muscle_dynamics_helper
         if helper is None:
             return False
+        zero_root_dofs = (
+            self._qfrc_applied_view.shape[1] == self._root_dof_count + helper.torque_dim
+        )
+        if zero_root_dofs:
+            self._clear_external_force_buffer()
+        else:
+            self._clear_applied_force_buffers()
         if self.settings.muscle.force_velocity.enabled:
             self._apply_force_velocity_activation_to_qfrc_native_tile(
                 helper,
                 activation,
                 include_passive=include_passive,
+                zero_root_dofs=zero_root_dofs,
             )
             return True
-        native_activation = activation
-        if self._activation_clamp_enabled != 0.0:
-            self._activation_apply_buffer.copy_(activation)
-            self._activation_apply_buffer.clamp_(
-                self._ACTIVATION_LOWER_BOUND,
-                self._ACTIVATION_UPPER_BOUND,
-            )
-            native_activation = self._activation_apply_buffer
         helper.launch_native_body_wrench_full_force_into(
-            activation=native_activation,
+            activation=activation,
             body_pos=self._xpos_view,
             body_quat=self._xquat_view,
             xipos=self._xipos_view,
@@ -1042,6 +1100,12 @@ class FastMuscleDynamicsMixin:
             output=self._qfrc_applied_view,
             include_passive_force=bool(include_passive),
             output_dof_offset=self._root_dof_count,
+            zero_root_dofs=zero_root_dofs,
+            clamp_activation=self._activation_clamp_enabled != 0.0,
+            add_action=residual_action,
+            add_action_scale=self._torque_action_scale
+            if residual_action is not None
+            else None,
         )
         return True
 
@@ -1051,6 +1115,7 @@ class FastMuscleDynamicsMixin:
         activation: torch.Tensor,
         *,
         include_passive: float,
+        zero_root_dofs: bool,
     ) -> None:
         """Explicit force-velocity force evaluated and projected in the native
         tiles; the path velocity comes from body velocities, not moment arms."""
@@ -1070,6 +1135,7 @@ class FastMuscleDynamicsMixin:
             output=self._qfrc_applied_view,
             include_passive_force=bool(include_passive),
             output_dof_offset=self._root_dof_count,
+            zero_root_dofs=zero_root_dofs,
         )
 
     def _muscle_dynamics_layer_static_metadata_cache_key(self) -> str | None:
@@ -1134,6 +1200,18 @@ class FastMuscleDynamicsMixin:
             # unsquashed Gaussian policy. The residual scale is applied by the
             # environment after sampling; it is not a hard action bound.
             return None
+        if self._action_mode == "musubi":
+            action = self.settings.action
+            assert isinstance(action, MusubiActionSettings)
+            scale = self._torque_action_scale_inv
+            if self._has_masked_torque_dofs:
+                scale = scale.index_select(0, self._active_torque_indices.long())
+            mean = (
+                torch.ones_like(scale)
+                if action.state_dependent_scale
+                else scale.detach().clone()
+            )
+            return ActionScaleSnapshot(mean_scale=mean, std_scale=torch.ones_like(mean))
         # Torque commands are scaled in the environment; the policy keeps
         # unit scales over its (possibly masked) action width.
         unit_scale = torch.ones_like(self._torque_action_scale)
@@ -1145,6 +1223,10 @@ class FastMuscleDynamicsMixin:
         )
 
     def get_policy_transform_semantics(self) -> PolicyTransformSemantics:
+        # No FastMuscle action clamps the Gaussian mean. MUSUBI's mean is the
+        # torque projected from the executed activation (see
+        # ``MuscleActivationRuntimeSpec.clamp_in_env``), and a [-1, 1] mean
+        # clamp would cut valid physical torque.
         return PolicyTransformSemantics()
 
     @staticmethod
@@ -1161,8 +1243,14 @@ class FastMuscleDynamicsMixin:
     def _masked_zero_2d_(values: torch.Tensor, reset_mask: torch.Tensor) -> None:
         masked_zero_2d_(values, reset_mask)
 
+    def _clear_external_force_buffer(self) -> None:
+        if getattr(self, "_action_mode", None) != "musubi" or getattr(
+            self, "_host_writes_xfrc_applied", True
+        ):
+            zero_(self._xfrc_applied_flat_view)
+
     def _clear_applied_force_buffers(self) -> None:
-        zero_(self._xfrc_applied_flat_view)
+        self._clear_external_force_buffer()
         zero_(self._qfrc_applied_view)
 
     def _transform_muscle_waypoints(self) -> None:
@@ -1377,7 +1465,6 @@ class FastMuscleDynamicsMixin:
         include_passive: float,
         require_muscle_state: bool = False,
     ) -> None:
-        self._clear_applied_force_buffers()
         if self._try_apply_activation_to_qfrc_native_tile(
             activation,
             include_active=include_active,
@@ -1385,6 +1472,7 @@ class FastMuscleDynamicsMixin:
             require_muscle_state=require_muscle_state,
         ):
             return
+        self._clear_applied_force_buffers()
         self._transform_muscle_waypoints()
         if self._waypoint_wrapping.count:
             force_activation = activation
@@ -1426,29 +1514,7 @@ class FastMuscleDynamicsMixin:
             self._update_muscle_force_velocity_state(
                 activation,
                 include_active=include_active,
-            )
-            wp.launch(
-                eval_muscle_force_magnitude_kernel,
-                dim=(self.num_envs, self.muscle_count),
-                inputs=[
-                    wp.from_torch(self.transformed_waypoints, dtype=wp.vec3),
-                    wp.from_torch(self.muscle_waypoint_start_i32, dtype=wp.int32),
-                    self._muscle_params_wp,
-                    self._muscle_force_velocity_effective_activation_wp,
-                    self._muscle_rest_length_wp,
-                    float(self.settings.muscle.force_scale),
-                    float(self._muscle_length_norm_min),
-                    float(self._muscle_length_norm_max),
-                    0.0,
-                    float(include_active),
-                    float(include_passive),
-                    self._muscle_active_force_model_params,
-                    self._muscle_passive_force_model_params,
-                ],
-                outputs=[
-                    self._muscle_length_wp,
-                    self._muscle_force_magnitude_wp,
-                ],
+                include_passive=include_passive,
             )
         else:
             wp.launch(

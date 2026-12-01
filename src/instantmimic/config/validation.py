@@ -845,6 +845,26 @@ def _validate_agent(value: object) -> tuple[Mapping[str, object], str]:
     ):
         if key in agent:
             _number(agent[key], f"agent.{key}", minimum=0)
+    if agent.get("activation_bounds") is not None:
+        bounds = _closed(
+            agent["activation_bounds"],
+            path="agent.activation_bounds",
+            allowed=field_names(agent_settings.ActivationBoundsConfig),
+            required={"weight", "tolerance_bounds"},
+        )
+        _number(bounds["weight"], "agent.activation_bounds.weight", minimum=0)
+        tolerance = _sequence(
+            bounds["tolerance_bounds"], "agent.activation_bounds.tolerance_bounds"
+        )
+        if len(tolerance) != 2:
+            _error(
+                "agent.activation_bounds.tolerance_bounds",
+                "must contain two tolerances",
+            )
+        for index, value in enumerate(tolerance):
+            _number(
+                value, f"agent.activation_bounds.tolerance_bounds.{index}", minimum=0
+            )
     if "activation_regularization" in agent:
         block = _closed(
             agent["activation_regularization"],
@@ -854,11 +874,6 @@ def _validate_agent(value: object) -> tuple[Mapping[str, object], str]:
         )
         _number(block["weight"], "agent.activation_regularization.weight", minimum=0)
         _number(block["target"], "agent.activation_regularization.target")
-        if "latent_prior" in agent:
-            _error(
-                "agent.activation_regularization",
-                "is not supported together with agent.latent_prior",
-            )
     if "latent_prior" in agent:
         block = _closed(
             agent["latent_prior"],
@@ -2114,21 +2129,49 @@ def _validate_play(value: object) -> None:
 
 def validate_semantic_mapping(values: Mapping[str, ThawedValue]) -> None:
     """Validate one resolved production schema-version-1 mapping."""
-    from instantmimic.rl.models.musubi_actor_critic import reject_unavailable_selectors
-
-    reject_unavailable_selectors(values)
     root = _closed(values, path="", allowed=_ROOT_KEYS, required=_ROOT_KEYS)
     _int(root["schema_version"], "schema_version")
     _int(root["seed"], "seed", minimum=-1)
     _string(root["task"], "task", nonempty=True)
     env = _mapping(root["env"], "env")
+    if "schema_version" in env:
+        _int(env["schema_version"], "env.schema_version", minimum=1)
     for removed, message in _REMOVED_ENV_KEYS.items():
         if removed in env:
             _error(f"env.{removed}", message)
     observations = env.get("observations")
     if isinstance(observations, Mapping) and "muscle_geometry" in observations:
-        _bool(observations["muscle_geometry"], "env.observations.muscle_geometry")
+        geometry = observations["muscle_geometry"]
+        if geometry is not False:
+            _closed(geometry, path="env.observations.muscle_geometry", allowed=set())
     agent, _ = _validate_agent(root["agent"])
+    action = env.get("action")
+    is_musubi = isinstance(action, Mapping) and action.get("type") == "musubi"
+    if is_musubi or env.get("command_policy_mode") == "frozen_latent":
+        from instantmimic.envs.controls.fast_muscle.config_models import ActionSettings
+
+        try:
+            ActionSettings.from_env_cfg(env)
+        except ValueError as exc:
+            raise ConfigSchemaError("env.action", str(exc)) from exc
+    if (
+        not is_musubi
+        and "activation_regularization" in agent
+        and agent.get("latent_prior", {}).get("enabled")
+    ):
+        _error(
+            "agent.activation_regularization",
+            "requires env.action.type=musubi together with agent.latent_prior",
+        )
+    if env.get("command_policy_mode") == "end_to_end":
+        if not is_musubi:
+            _error("env.command_policy_mode", "requires env.action.type=musubi")
+        if agent.get("latent_prior", {}).get("enabled"):
+            _error(
+                "agent.latent_prior", "must be disabled for end-to-end command reuse"
+            )
+    if agent.get("activation_bounds") is not None and not is_musubi:
+        _error("agent.activation_bounds", "requires env.action.type=musubi")
     scene = env.get("scene")
     raw_num_envs = (
         scene.get("num_envs") if isinstance(scene, Mapping) else env.get("num_envs")

@@ -2,6 +2,18 @@
 defaults:
 - /humanoid/amass/base@_global_
 - _self_
+env:
+  observations:
+    root_target: false
+    joint_state:
+      pose: 6d
+      velocity: qvel
+    future_reference:
+      frames: 1
+      step: 1
+    body_source: all
+    previous_action:
+      source: action
 trainer:
   clip_failure_benchmark:
     interval: 100

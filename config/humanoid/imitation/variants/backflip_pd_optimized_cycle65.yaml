@@ -13,7 +13,7 @@ env:
   action:
     scale: 0.875
   observations:
-    include_root_target: true
+    root_target: {}
 
   reset:
     motion_noise_std: 0.01

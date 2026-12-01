@@ -11,6 +11,9 @@ from instantmimic.envs.freemusco.tasks.freemusco_imitation_env_cfg import (
 class FreemuscoCommandEnvCfg(FreemuscoImitationEnvCfg):
     species: str = "ostrich"
     imitation_reward_threshold: float = 0.0
+    command_policy_mode: str = "direct"
+    low_level_checkpoint: str | None = None
+    low_level_residual_scale: float = 1.0
     command_mode: str = "velocity_heading"  # velocity_heading | point_goal
 
     termination_height: float = 0.6

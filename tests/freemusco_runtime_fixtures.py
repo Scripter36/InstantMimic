@@ -32,7 +32,6 @@ def _run_model_values(species: FreemuscoSpecies) -> dict[str, object]:
         "foot_body_names": ["toes_r", "toes_l"],
         "root_yaw_joint_name": "pelvis_rotation",
         "forward_joint_name": "pelvis_tx",
-        "qpos_observation_skip": "forward_joint",
         "torso_tilt_source": "torso_upright",
         "mjcf_path": "data/freemusco/animal/chimanoid/chimanoid.xml",
     }
@@ -43,7 +42,9 @@ def build_freemusco_run_cfg(
     species: FreemuscoSpecies,
     include_muscle_observation_blocks: bool,
     include_heading_frame_body_state_obs: bool = False,
-    action_type: Literal["mujoco_activation", "torque"] = "mujoco_activation",
+    action_type: Literal[
+        "mujoco_activation", "torque", "activation"
+    ] = "mujoco_activation",
 ) -> FreemuscoRunEnvCfg:
     model_values = _run_model_values(species)
     mjcf_path = str(model_values.pop("mjcf_path"))
@@ -51,13 +52,17 @@ def build_freemusco_run_cfg(
         seed=1234,
         scene=InteractiveSceneCfg(num_envs=1),
         species=species,
-        action={"type": "mujoco_activation", "space": 120},
-        observations={"previous_action": None, "applied_torque": False},
-        include_muscle_observation_blocks=include_muscle_observation_blocks,
-        include_heading_frame_body_state_obs=include_heading_frame_body_state_obs,
+        action={"type": action_type, "space": 120},
         **model_values,
     )
     cfg.sim.mjcf_path = mjcf_path
+    if action_type != "mujoco_activation":
+        cfg.observations = {
+            "previous_action": False,
+            "applied_torque": False,
+            "muscle_state": {} if include_muscle_observation_blocks else False,
+            "heading_body_state": {} if include_heading_frame_body_state_obs else False,
+        }
     if action_type == "torque":
         model = mujoco.MjModel.from_xml_path(str(resolve_project_path(mjcf_path)))
         cfg.action = {"type": "torque", "space": model.nv - 6, "scale": 1.0}
@@ -117,12 +122,12 @@ def build_freemusco_imitation_cfg(
         random_init=False,
         smooth_cycle=False,
         observations={
-            "previous_action": "action",
-            "applied_torque": True,
-            "muscle_geometry": True,
+            "previous_action": {"source": "action"},
+            "applied_torque": {},
+            "muscle_geometry": {},
+            "muscle_state": False,
         },
         activation_visualization={"enabled": False},
-        include_muscle_observation_blocks=False,
     )
     cfg.sim.mjcf_path = path
     return cfg

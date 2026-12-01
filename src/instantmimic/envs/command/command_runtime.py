@@ -461,19 +461,25 @@ class CommandRuntime:
         command_ofs = deployable_dim
 
         if env._command_mode == "velocity_heading":
+            target_dir = self.target_direction()
+            command_direction = target_dir
+            if getattr(env.cfg, "command_policy_mode", "direct") in {
+                "frozen_latent",
+                "end_to_end",
+            }:
+                root_pos, root_quat = env._root_pos_quat()
+                _, yaw = get_heading_frame(root_pos, root_quat)
+                command_direction = quat_torch.mul_vec(
+                    quat_torch.inverse(yaw), torch.nn.functional.pad(target_dir, (0, 1))
+                )[:, :2]
             if self._direction_only_enabled():
-                command_observation_buffer[:, 0:1].copy_(torch.cos(env._target_heading))
-                command_observation_buffer[:, 1:2].copy_(torch.sin(env._target_heading))
+                command_observation_buffer[:, :2].copy_(command_direction)
             else:
-                target_dir = self.target_direction()
                 forward_speed = torch.sum(
-                    env._planar_velocity() * target_dir,
-                    dim=-1,
-                    keepdim=True,
+                    env._planar_velocity() * target_dir, dim=-1, keepdim=True
                 )
                 command_observation_buffer[:, 0:1].copy_(env._target_speed)
-                command_observation_buffer[:, 1:2].copy_(torch.cos(env._target_heading))
-                command_observation_buffer[:, 2:3].copy_(torch.sin(env._target_heading))
+                command_observation_buffer[:, 1:3].copy_(command_direction)
                 command_observation_buffer[:, 3:4].copy_(
                     env._target_speed - forward_speed
                 )

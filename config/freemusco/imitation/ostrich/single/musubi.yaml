@@ -5,9 +5,53 @@ defaults:
 env:
   action:
     type: musubi
+    space: 120
+    scale: auto
+    activation:
+      function: clamp
+      clamp_in_env: true
+    bounds:
+      env_clip: false
+      actor_clip: false
+    adaptive_scale:
+      enabled: true
+      percentile: 95.0
+      margin: 1.0
+      ema_alpha: 0.15
+      sample_count: 4096
+      batch_size: 512
+      warmup_updates: 5
+      update_interval: 1
+      min_scale: 0.001
+      update_ratio:
+      - 0.95
+      - 1.05
+  muscle:
+    passive_force:
+      env: false
+      actor: true
+  use_parallelized_kernel_launch: true
+  use_optimized_kernel: true
 experiment:
   directory: freemusco/imitation/ostrich/single/musubi
   write_interval: 3
   episode_metrics_interval: 3
   writer_max_queue: 256
   writer_flush_secs: 120
+agent:
+  optimizer:
+    type: adamw
+    weight_decay: 3.0e-05
+    eps: 2.0e-05
+  activation_regularization:
+    weight: 0.1
+    target: 0.0
+  activation_bounds:
+    weight: 1.0
+    tolerance_bounds:
+    - 0.0
+    - 0.0
+models:
+  actor:
+    distribution:
+      initial_log_std: -2.1

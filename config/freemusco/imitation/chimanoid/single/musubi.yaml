@@ -5,9 +5,71 @@ defaults:
 env:
   action:
     type: musubi
+    space: 120
+    scale:
+    - 220.0
+    - 215.0
+    - 76.0
+    - 250.0
+    - 165.0
+    - 82.0
+    - 16.0
+    - 2.7
+    - 220.0
+    - 215.0
+    - 76.0
+    - 250.0
+    - 165.0
+    - 82.0
+    - 16.0
+    - 2.7
+    - 210.0
+    - 235.0
+    - 70.0
+    - 84.0
+    - 45.0
+    - 110.0
+    - 41.0
+    - 1.8
+    - 2.0
+    - 0.4
+    - 83.0
+    - 44.0
+    - 110.0
+    - 41.0
+    - 4.4
+    - 2.9
+    - 0.4
+    activation:
+      function: clamp
+      clamp_in_env: true
+    bounds:
+      env_clip: false
+      actor_clip: false
+  muscle:
+    passive_force:
+      env: false
+      actor: true
 experiment:
   directory: freemusco/imitation/chimanoid/single/musubi
   write_interval: 3
   episode_metrics_interval: 3
   writer_max_queue: 256
   writer_flush_secs: 120
+agent:
+  optimizer:
+    type: adamw
+    weight_decay: 3.0e-05
+    eps: 2.0e-05
+  activation_regularization:
+    weight: 0.1
+    target: 0.0
+  activation_bounds:
+    weight: 1.0
+    tolerance_bounds:
+    - 0.0
+    - 0.0
+models:
+  actor:
+    distribution:
+      initial_log_std: -2.8

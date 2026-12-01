@@ -2387,6 +2387,8 @@ def _make_accumulate_lbs_body_wrench_native_tile_full_force_kernel(
         waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
         waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
         waypoint_attachment_local_weight1: wp.array(dtype=wp.vec4),
+        muscle_order: wp.array(dtype=wp.int32),
+        clamp_activation: int,
         partial_wrench: wp.array3d(dtype=wp.float32),
         env_idx: int,
         tile_idx: int,
@@ -2427,6 +2429,8 @@ def _make_accumulate_lbs_body_wrench_native_tile_full_force_kernel(
         waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
         waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
         waypoint_attachment_local_weight1: wp.array(dtype=wp.vec4),
+        muscle_order: wp.array(dtype=wp.int32),
+        clamp_activation: int,
         partial_wrench: wp.array3d(dtype=wp.float32),
     ):
         env_idx, tile_idx, lane_idx = wp.tid()
@@ -2451,6 +2455,8 @@ def _make_accumulate_lbs_body_wrench_native_tile_full_force_kernel(
             waypoint_attachment_body2,
             waypoint_attachment_local_weight0,
             waypoint_attachment_local_weight1,
+            muscle_order,
+            clamp_activation,
             partial_wrench,
             env_idx,
             tile_idx,
@@ -2750,6 +2756,7 @@ def _make_accumulate_lbs_body_wrench_native_tile_cached_force_kernel(
         waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
         waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
         waypoint_attachment_local_weight1: wp.array(dtype=wp.vec4),
+        muscle_order: wp.array(dtype=wp.int32),
         partial_wrench: wp.array3d(dtype=wp.float32),
         include_passive: int,
         env_idx: int,
@@ -2789,6 +2796,7 @@ def _make_accumulate_lbs_body_wrench_native_tile_cached_force_kernel(
         waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
         waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
         waypoint_attachment_local_weight1: wp.array(dtype=wp.vec4),
+        muscle_order: wp.array(dtype=wp.int32),
         include_passive: int,
         partial_wrench: wp.array3d(dtype=wp.float32),
     ):
@@ -2812,6 +2820,7 @@ def _make_accumulate_lbs_body_wrench_native_tile_cached_force_kernel(
             waypoint_attachment_body2,
             waypoint_attachment_local_weight0,
             waypoint_attachment_local_weight1,
+            muscle_order,
             partial_wrench,
             include_passive,
             env_idx,
@@ -3820,6 +3829,509 @@ def make_accumulate_lbs_activation_grad_fixed2_direct_start_from_body_adjoint_mu
     return _accumulate_lbs_activation_grad_fixed2_direct_start_from_body_adjoint_multi_root_kernel
 
 
+@wp.struct
+class _LbsDirectWaypointAdjoint:
+    """Blended world waypoint position and weighted body-adjoint vector."""
+
+    blended: wp.vec3
+    adjoint: wp.vec3
+
+
+@wp.func
+def _lbs_direct_fixed1_waypoint_adjoint_single_root_wp(
+    env_idx: int,
+    waypoint_idx: int,
+    root_body_idx: int,
+    waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
+    waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
+    body_pos: wp.array2d(dtype=wp.vec3),
+    normalized_body_quat: wp.array2d(dtype=wp.quat),
+    subtree_com: wp.array2d(dtype=wp.vec3),
+    body_linear_adjoint: wp.array3d(dtype=wp.float32),
+    body_angular_adjoint: wp.array3d(dtype=wp.float32),
+) -> _LbsDirectWaypointAdjoint:
+    out = _LbsDirectWaypointAdjoint()
+    body2 = native_load_vec2i_wp(waypoint_attachment_body2, waypoint_idx)
+    lw0 = native_load_vec4_wp(waypoint_attachment_local_weight0, waypoint_idx)
+    b0 = body2[0]
+    p0 = _lbs_fixed2_attachment_point_normalized_wp(
+        env_idx, b0, lw0, body_pos, normalized_body_quat
+    )
+    lin0 = wp.vec3(
+        body_linear_adjoint[env_idx, b0, 0],
+        body_linear_adjoint[env_idx, b0, 1],
+        body_linear_adjoint[env_idx, b0, 2],
+    )
+    ang0 = wp.vec3(
+        body_angular_adjoint[env_idx, b0, 0],
+        body_angular_adjoint[env_idx, b0, 1],
+        body_angular_adjoint[env_idx, b0, 2],
+    )
+    out.blended = lw0[3] * p0
+    out.adjoint = lw0[3] * (
+        lin0 + wp.cross(ang0, p0 - subtree_com[env_idx, root_body_idx])
+    )
+    return out
+
+
+@wp.func
+def _lbs_direct_fixed1_waypoint_adjoint_multi_root_wp(
+    env_idx: int,
+    waypoint_idx: int,
+    body_rootid: wp.array(dtype=wp.int32),
+    waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
+    waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
+    body_pos: wp.array2d(dtype=wp.vec3),
+    normalized_body_quat: wp.array2d(dtype=wp.quat),
+    subtree_com: wp.array2d(dtype=wp.vec3),
+    body_linear_adjoint: wp.array3d(dtype=wp.float32),
+    body_angular_adjoint: wp.array3d(dtype=wp.float32),
+) -> _LbsDirectWaypointAdjoint:
+    out = _LbsDirectWaypointAdjoint()
+    body2 = native_load_vec2i_wp(waypoint_attachment_body2, waypoint_idx)
+    lw0 = native_load_vec4_wp(waypoint_attachment_local_weight0, waypoint_idx)
+    b0 = body2[0]
+    p0 = _lbs_fixed2_attachment_point_normalized_wp(
+        env_idx, b0, lw0, body_pos, normalized_body_quat
+    )
+    lin0 = wp.vec3(
+        body_linear_adjoint[env_idx, b0, 0],
+        body_linear_adjoint[env_idx, b0, 1],
+        body_linear_adjoint[env_idx, b0, 2],
+    )
+    ang0 = wp.vec3(
+        body_angular_adjoint[env_idx, b0, 0],
+        body_angular_adjoint[env_idx, b0, 1],
+        body_angular_adjoint[env_idx, b0, 2],
+    )
+    out.blended = lw0[3] * p0
+    out.adjoint = lw0[3] * (
+        lin0 + wp.cross(ang0, p0 - subtree_com[env_idx, body_rootid[b0]])
+    )
+    return out
+
+
+@wp.func
+def _lbs_direct_fixed2_waypoint_adjoint_single_root_wp(
+    env_idx: int,
+    waypoint_idx: int,
+    root_body_idx: int,
+    waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
+    waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
+    waypoint_attachment_local_weight1: wp.array(dtype=wp.vec4),
+    body_pos: wp.array2d(dtype=wp.vec3),
+    normalized_body_quat: wp.array2d(dtype=wp.quat),
+    subtree_com: wp.array2d(dtype=wp.vec3),
+    body_linear_adjoint: wp.array3d(dtype=wp.float32),
+    body_angular_adjoint: wp.array3d(dtype=wp.float32),
+) -> _LbsDirectWaypointAdjoint:
+    out = _LbsDirectWaypointAdjoint()
+    body2 = native_load_vec2i_wp(waypoint_attachment_body2, waypoint_idx)
+    lw0 = native_load_vec4_wp(waypoint_attachment_local_weight0, waypoint_idx)
+    lw1 = native_load_vec4_wp(waypoint_attachment_local_weight1, waypoint_idx)
+    b0 = body2[0]
+    b1 = body2[1]
+    p0 = _lbs_fixed2_attachment_point_normalized_wp(
+        env_idx, b0, lw0, body_pos, normalized_body_quat
+    )
+    p1 = _lbs_fixed2_attachment_point_normalized_wp(
+        env_idx, b1, lw1, body_pos, normalized_body_quat
+    )
+    com = subtree_com[env_idx, root_body_idx]
+    lin0 = wp.vec3(
+        body_linear_adjoint[env_idx, b0, 0],
+        body_linear_adjoint[env_idx, b0, 1],
+        body_linear_adjoint[env_idx, b0, 2],
+    )
+    ang0 = wp.vec3(
+        body_angular_adjoint[env_idx, b0, 0],
+        body_angular_adjoint[env_idx, b0, 1],
+        body_angular_adjoint[env_idx, b0, 2],
+    )
+    lin1 = wp.vec3(
+        body_linear_adjoint[env_idx, b1, 0],
+        body_linear_adjoint[env_idx, b1, 1],
+        body_linear_adjoint[env_idx, b1, 2],
+    )
+    ang1 = wp.vec3(
+        body_angular_adjoint[env_idx, b1, 0],
+        body_angular_adjoint[env_idx, b1, 1],
+        body_angular_adjoint[env_idx, b1, 2],
+    )
+    out.blended = lw0[3] * p0 + lw1[3] * p1
+    out.adjoint = lw0[3] * (lin0 + wp.cross(ang0, p0 - com)) + lw1[3] * (
+        lin1 + wp.cross(ang1, p1 - com)
+    )
+    return out
+
+
+@wp.func
+def _lbs_direct_fixed2_waypoint_adjoint_multi_root_wp(
+    env_idx: int,
+    waypoint_idx: int,
+    body_rootid: wp.array(dtype=wp.int32),
+    waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
+    waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
+    waypoint_attachment_local_weight1: wp.array(dtype=wp.vec4),
+    body_pos: wp.array2d(dtype=wp.vec3),
+    normalized_body_quat: wp.array2d(dtype=wp.quat),
+    subtree_com: wp.array2d(dtype=wp.vec3),
+    body_linear_adjoint: wp.array3d(dtype=wp.float32),
+    body_angular_adjoint: wp.array3d(dtype=wp.float32),
+) -> _LbsDirectWaypointAdjoint:
+    out = _LbsDirectWaypointAdjoint()
+    body2 = native_load_vec2i_wp(waypoint_attachment_body2, waypoint_idx)
+    lw0 = native_load_vec4_wp(waypoint_attachment_local_weight0, waypoint_idx)
+    lw1 = native_load_vec4_wp(waypoint_attachment_local_weight1, waypoint_idx)
+    b0 = body2[0]
+    b1 = body2[1]
+    p0 = _lbs_fixed2_attachment_point_normalized_wp(
+        env_idx, b0, lw0, body_pos, normalized_body_quat
+    )
+    p1 = _lbs_fixed2_attachment_point_normalized_wp(
+        env_idx, b1, lw1, body_pos, normalized_body_quat
+    )
+    lin0 = wp.vec3(
+        body_linear_adjoint[env_idx, b0, 0],
+        body_linear_adjoint[env_idx, b0, 1],
+        body_linear_adjoint[env_idx, b0, 2],
+    )
+    ang0 = wp.vec3(
+        body_angular_adjoint[env_idx, b0, 0],
+        body_angular_adjoint[env_idx, b0, 1],
+        body_angular_adjoint[env_idx, b0, 2],
+    )
+    lin1 = wp.vec3(
+        body_linear_adjoint[env_idx, b1, 0],
+        body_linear_adjoint[env_idx, b1, 1],
+        body_linear_adjoint[env_idx, b1, 2],
+    )
+    ang1 = wp.vec3(
+        body_angular_adjoint[env_idx, b1, 0],
+        body_angular_adjoint[env_idx, b1, 1],
+        body_angular_adjoint[env_idx, b1, 2],
+    )
+    out.blended = lw0[3] * p0 + lw1[3] * p1
+    out.adjoint = lw0[3] * (
+        lin0 + wp.cross(ang0, p0 - subtree_com[env_idx, body_rootid[b0]])
+    ) + lw1[3] * (lin1 + wp.cross(ang1, p1 - subtree_com[env_idx, body_rootid[b1]]))
+    return out
+
+
+@cache
+def make_accumulate_lbs_activation_grad_fixed1_direct_muscle_from_body_adjoint_kernel(
+    single_root_body_idx: int,
+    use_segment_start_formula: bool = False,
+):
+    root_body_idx = int(single_root_body_idx)
+    use_segment_start_formula_flag = 1 if bool(use_segment_start_formula) else 0
+
+    @wp.kernel(enable_backward=False)
+    @expose_kernel_name
+    def accumulate_lbs_activation_grad_fixed1_direct_muscle_kernel(
+        body_pos: wp.array2d(dtype=wp.vec3),
+        normalized_body_quat: wp.array2d(dtype=wp.quat),
+        subtree_com: wp.array2d(dtype=wp.vec3),
+        unit_force_magnitude: wp.array2d(dtype=wp.float32),
+        body_linear_adjoint: wp.array3d(dtype=wp.float32),
+        body_angular_adjoint: wp.array3d(dtype=wp.float32),
+        apply_muscle_segment_offsets: wp.array(dtype=wp.int32),
+        apply_segment_start_idx: wp.array(dtype=wp.int32),
+        waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
+        waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
+        grad_activation: wp.array2d(dtype=wp.float32),
+    ):
+        env_idx, muscle_idx = wp.tid()
+        seg_begin = apply_muscle_segment_offsets[muscle_idx]
+        seg_end = apply_muscle_segment_offsets[muscle_idx + 1]
+        unit_force = unit_force_magnitude[env_idx, muscle_idx]
+        if seg_begin >= seg_end or unit_force == 0.0:
+            grad_activation[env_idx, muscle_idx] = 0.0
+            return
+        root = wp.static(root_body_idx)
+        total = float(0.0)
+        prev_wp = int(-1)
+        prev_state = _LbsDirectWaypointAdjoint()
+        for seg_idx in range(seg_begin, seg_end):
+            start_wp = apply_segment_start_idx[seg_idx]
+            if wp.static(use_segment_start_formula_flag) != 0:
+                start_wp = seg_idx + muscle_idx
+            if start_wp == prev_wp:
+                start_state = prev_state
+            else:
+                start_state = _lbs_direct_fixed1_waypoint_adjoint_single_root_wp(
+                    env_idx,
+                    start_wp,
+                    root,
+                    waypoint_attachment_body2,
+                    waypoint_attachment_local_weight0,
+                    body_pos,
+                    normalized_body_quat,
+                    subtree_com,
+                    body_linear_adjoint,
+                    body_angular_adjoint,
+                )
+            end_wp = start_wp + 1
+            end_state = _lbs_direct_fixed1_waypoint_adjoint_single_root_wp(
+                env_idx,
+                end_wp,
+                root,
+                waypoint_attachment_body2,
+                waypoint_attachment_local_weight0,
+                body_pos,
+                normalized_body_quat,
+                subtree_com,
+                body_linear_adjoint,
+                body_angular_adjoint,
+            )
+            segment = end_state.blended - start_state.blended
+            inv_len = 1.0 / wp.sqrt(wp.max(wp.dot(segment, segment), 1.0e-16))
+            total = total + wp.dot(
+                start_state.adjoint - end_state.adjoint, segment * inv_len
+            )
+            prev_wp = end_wp
+            prev_state = end_state
+        grad_activation[env_idx, muscle_idx] = unit_force * total
+
+    return accumulate_lbs_activation_grad_fixed1_direct_muscle_kernel
+
+
+@cache
+def make_accumulate_lbs_activation_grad_fixed1_direct_muscle_from_body_adjoint_multi_root_kernel(
+    use_segment_start_formula: bool = False,
+):
+    use_segment_start_formula_flag = 1 if bool(use_segment_start_formula) else 0
+
+    @wp.kernel(enable_backward=False)
+    @expose_kernel_name
+    def accumulate_lbs_activation_grad_fixed1_direct_muscle_multi_root_kernel(
+        body_pos: wp.array2d(dtype=wp.vec3),
+        normalized_body_quat: wp.array2d(dtype=wp.quat),
+        subtree_com: wp.array2d(dtype=wp.vec3),
+        unit_force_magnitude: wp.array2d(dtype=wp.float32),
+        body_rootid: wp.array(dtype=wp.int32),
+        body_linear_adjoint: wp.array3d(dtype=wp.float32),
+        body_angular_adjoint: wp.array3d(dtype=wp.float32),
+        apply_muscle_segment_offsets: wp.array(dtype=wp.int32),
+        apply_segment_start_idx: wp.array(dtype=wp.int32),
+        waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
+        waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
+        grad_activation: wp.array2d(dtype=wp.float32),
+    ):
+        env_idx, muscle_idx = wp.tid()
+        seg_begin = apply_muscle_segment_offsets[muscle_idx]
+        seg_end = apply_muscle_segment_offsets[muscle_idx + 1]
+        unit_force = unit_force_magnitude[env_idx, muscle_idx]
+        if seg_begin >= seg_end or unit_force == 0.0:
+            grad_activation[env_idx, muscle_idx] = 0.0
+            return
+        total = float(0.0)
+        prev_wp = int(-1)
+        prev_state = _LbsDirectWaypointAdjoint()
+        for seg_idx in range(seg_begin, seg_end):
+            start_wp = apply_segment_start_idx[seg_idx]
+            if wp.static(use_segment_start_formula_flag) != 0:
+                start_wp = seg_idx + muscle_idx
+            if start_wp == prev_wp:
+                start_state = prev_state
+            else:
+                start_state = _lbs_direct_fixed1_waypoint_adjoint_multi_root_wp(
+                    env_idx,
+                    start_wp,
+                    body_rootid,
+                    waypoint_attachment_body2,
+                    waypoint_attachment_local_weight0,
+                    body_pos,
+                    normalized_body_quat,
+                    subtree_com,
+                    body_linear_adjoint,
+                    body_angular_adjoint,
+                )
+            end_wp = start_wp + 1
+            end_state = _lbs_direct_fixed1_waypoint_adjoint_multi_root_wp(
+                env_idx,
+                end_wp,
+                body_rootid,
+                waypoint_attachment_body2,
+                waypoint_attachment_local_weight0,
+                body_pos,
+                normalized_body_quat,
+                subtree_com,
+                body_linear_adjoint,
+                body_angular_adjoint,
+            )
+            segment = end_state.blended - start_state.blended
+            inv_len = 1.0 / wp.sqrt(wp.max(wp.dot(segment, segment), 1.0e-16))
+            total = total + wp.dot(
+                start_state.adjoint - end_state.adjoint, segment * inv_len
+            )
+            prev_wp = end_wp
+            prev_state = end_state
+        grad_activation[env_idx, muscle_idx] = unit_force * total
+
+    return accumulate_lbs_activation_grad_fixed1_direct_muscle_multi_root_kernel
+
+
+@cache
+def make_accumulate_lbs_activation_grad_fixed2_direct_muscle_from_body_adjoint_kernel(
+    single_root_body_idx: int,
+    use_segment_start_formula: bool = False,
+):
+    root_body_idx = int(single_root_body_idx)
+    use_segment_start_formula_flag = 1 if bool(use_segment_start_formula) else 0
+
+    @wp.kernel(enable_backward=False)
+    @expose_kernel_name
+    def accumulate_lbs_activation_grad_fixed2_direct_muscle_kernel(
+        body_pos: wp.array2d(dtype=wp.vec3),
+        normalized_body_quat: wp.array2d(dtype=wp.quat),
+        subtree_com: wp.array2d(dtype=wp.vec3),
+        unit_force_magnitude: wp.array2d(dtype=wp.float32),
+        body_linear_adjoint: wp.array3d(dtype=wp.float32),
+        body_angular_adjoint: wp.array3d(dtype=wp.float32),
+        apply_muscle_segment_offsets: wp.array(dtype=wp.int32),
+        apply_segment_start_idx: wp.array(dtype=wp.int32),
+        waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
+        waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
+        waypoint_attachment_local_weight1: wp.array(dtype=wp.vec4),
+        grad_activation: wp.array2d(dtype=wp.float32),
+    ):
+        env_idx, muscle_idx = wp.tid()
+        seg_begin = apply_muscle_segment_offsets[muscle_idx]
+        seg_end = apply_muscle_segment_offsets[muscle_idx + 1]
+        unit_force = unit_force_magnitude[env_idx, muscle_idx]
+        if seg_begin >= seg_end or unit_force == 0.0:
+            grad_activation[env_idx, muscle_idx] = 0.0
+            return
+        root = wp.static(root_body_idx)
+        total = float(0.0)
+        prev_wp = int(-1)
+        prev_state = _LbsDirectWaypointAdjoint()
+        for seg_idx in range(seg_begin, seg_end):
+            start_wp = apply_segment_start_idx[seg_idx]
+            if wp.static(use_segment_start_formula_flag) != 0:
+                start_wp = seg_idx + muscle_idx
+            if start_wp == prev_wp:
+                start_state = prev_state
+            else:
+                start_state = _lbs_direct_fixed2_waypoint_adjoint_single_root_wp(
+                    env_idx,
+                    start_wp,
+                    root,
+                    waypoint_attachment_body2,
+                    waypoint_attachment_local_weight0,
+                    waypoint_attachment_local_weight1,
+                    body_pos,
+                    normalized_body_quat,
+                    subtree_com,
+                    body_linear_adjoint,
+                    body_angular_adjoint,
+                )
+            end_wp = start_wp + 1
+            end_state = _lbs_direct_fixed2_waypoint_adjoint_single_root_wp(
+                env_idx,
+                end_wp,
+                root,
+                waypoint_attachment_body2,
+                waypoint_attachment_local_weight0,
+                waypoint_attachment_local_weight1,
+                body_pos,
+                normalized_body_quat,
+                subtree_com,
+                body_linear_adjoint,
+                body_angular_adjoint,
+            )
+            segment = end_state.blended - start_state.blended
+            inv_len = 1.0 / wp.sqrt(wp.max(wp.dot(segment, segment), 1.0e-16))
+            total = total + wp.dot(
+                start_state.adjoint - end_state.adjoint, segment * inv_len
+            )
+            prev_wp = end_wp
+            prev_state = end_state
+        grad_activation[env_idx, muscle_idx] = unit_force * total
+
+    return accumulate_lbs_activation_grad_fixed2_direct_muscle_kernel
+
+
+@cache
+def make_accumulate_lbs_activation_grad_fixed2_direct_muscle_from_body_adjoint_multi_root_kernel(
+    use_segment_start_formula: bool = False,
+):
+    use_segment_start_formula_flag = 1 if bool(use_segment_start_formula) else 0
+
+    @wp.kernel(enable_backward=False)
+    @expose_kernel_name
+    def accumulate_lbs_activation_grad_fixed2_direct_muscle_multi_root_kernel(
+        body_pos: wp.array2d(dtype=wp.vec3),
+        normalized_body_quat: wp.array2d(dtype=wp.quat),
+        subtree_com: wp.array2d(dtype=wp.vec3),
+        unit_force_magnitude: wp.array2d(dtype=wp.float32),
+        body_rootid: wp.array(dtype=wp.int32),
+        body_linear_adjoint: wp.array3d(dtype=wp.float32),
+        body_angular_adjoint: wp.array3d(dtype=wp.float32),
+        apply_muscle_segment_offsets: wp.array(dtype=wp.int32),
+        apply_segment_start_idx: wp.array(dtype=wp.int32),
+        waypoint_attachment_body2: wp.array(dtype=wp.vec2i),
+        waypoint_attachment_local_weight0: wp.array(dtype=wp.vec4),
+        waypoint_attachment_local_weight1: wp.array(dtype=wp.vec4),
+        grad_activation: wp.array2d(dtype=wp.float32),
+    ):
+        env_idx, muscle_idx = wp.tid()
+        seg_begin = apply_muscle_segment_offsets[muscle_idx]
+        seg_end = apply_muscle_segment_offsets[muscle_idx + 1]
+        unit_force = unit_force_magnitude[env_idx, muscle_idx]
+        if seg_begin >= seg_end or unit_force == 0.0:
+            grad_activation[env_idx, muscle_idx] = 0.0
+            return
+        total = float(0.0)
+        prev_wp = int(-1)
+        prev_state = _LbsDirectWaypointAdjoint()
+        for seg_idx in range(seg_begin, seg_end):
+            start_wp = apply_segment_start_idx[seg_idx]
+            if wp.static(use_segment_start_formula_flag) != 0:
+                start_wp = seg_idx + muscle_idx
+            if start_wp == prev_wp:
+                start_state = prev_state
+            else:
+                start_state = _lbs_direct_fixed2_waypoint_adjoint_multi_root_wp(
+                    env_idx,
+                    start_wp,
+                    body_rootid,
+                    waypoint_attachment_body2,
+                    waypoint_attachment_local_weight0,
+                    waypoint_attachment_local_weight1,
+                    body_pos,
+                    normalized_body_quat,
+                    subtree_com,
+                    body_linear_adjoint,
+                    body_angular_adjoint,
+                )
+            end_wp = start_wp + 1
+            end_state = _lbs_direct_fixed2_waypoint_adjoint_multi_root_wp(
+                env_idx,
+                end_wp,
+                body_rootid,
+                waypoint_attachment_body2,
+                waypoint_attachment_local_weight0,
+                waypoint_attachment_local_weight1,
+                body_pos,
+                normalized_body_quat,
+                subtree_com,
+                body_linear_adjoint,
+                body_angular_adjoint,
+            )
+            segment = end_state.blended - start_state.blended
+            inv_len = 1.0 / wp.sqrt(wp.max(wp.dot(segment, segment), 1.0e-16))
+            total = total + wp.dot(
+                start_state.adjoint - end_state.adjoint, segment * inv_len
+            )
+            prev_wp = end_wp
+            prev_state = end_state
+        grad_activation[env_idx, muscle_idx] = unit_force * total
+
+    return accumulate_lbs_activation_grad_fixed2_direct_muscle_multi_root_kernel
+
+
 @wp.kernel(enable_backward=False)
 def _compute_muscle_dynamics_contribution_lbs_sparse_kernel(
     transformed_waypoints: wp.array2d(dtype=wp.vec3),
@@ -4086,6 +4598,312 @@ def _compute_lbs_torque_bounds_tile_partials_kernel(
     if lane_idx == 0:
         partial_lower[env_idx, chunk_idx] = wp.tile_extract(lower_sum, 0)
         partial_upper[env_idx, chunk_idx] = wp.tile_extract(upper_sum, 0)
+
+
+@wp.func
+def _lbs_bounds_waypoint_term_single_root_wp(
+    env_idx: int,
+    linear_cdof: wp.vec3,
+    angular_cdof: wp.vec3,
+    root_com: wp.vec3,
+    body_pos: wp.array2d(dtype=wp.vec3),
+    normalized_body_quat: wp.array2d(dtype=wp.quat),
+    begin_idx: int,
+    end_idx: int,
+    active_attach_body: wp.array(dtype=wp.int32),
+    active_attach_local: wp.array(dtype=wp.vec3),
+    active_attach_coeff_weight: wp.array(dtype=wp.float32),
+) -> wp.vec3:
+    term_sum = wp.vec3(0.0, 0.0, 0.0)
+    for active_idx in range(begin_idx, end_idx):
+        body_idx = active_attach_body[active_idx]
+        point = body_pos[env_idx, body_idx] + rot_vec_quat(
+            active_attach_local[active_idx],
+            normalized_body_quat[env_idx, body_idx],
+        )
+        term = linear_cdof + wp.cross(angular_cdof, point - root_com)
+        term_sum = term_sum + active_attach_coeff_weight[active_idx] * term
+    return term_sum
+
+
+@wp.func
+def _lbs_bounds_waypoint_term_multi_root_wp(
+    env_idx: int,
+    linear_cdof: wp.vec3,
+    angular_cdof: wp.vec3,
+    body_pos: wp.array2d(dtype=wp.vec3),
+    normalized_body_quat: wp.array2d(dtype=wp.quat),
+    subtree_com: wp.array2d(dtype=wp.vec3),
+    body_rootid: wp.array(dtype=wp.int32),
+    begin_idx: int,
+    end_idx: int,
+    active_attach_body: wp.array(dtype=wp.int32),
+    active_attach_local: wp.array(dtype=wp.vec3),
+    active_attach_coeff_weight: wp.array(dtype=wp.float32),
+) -> wp.vec3:
+    term_sum = wp.vec3(0.0, 0.0, 0.0)
+    for active_idx in range(begin_idx, end_idx):
+        body_idx = active_attach_body[active_idx]
+        point = body_pos[env_idx, body_idx] + rot_vec_quat(
+            active_attach_local[active_idx],
+            normalized_body_quat[env_idx, body_idx],
+        )
+        root_idx = body_rootid[body_idx]
+        term = linear_cdof + wp.cross(
+            angular_cdof, point - subtree_com[env_idx, root_idx]
+        )
+        term_sum = term_sum + active_attach_coeff_weight[active_idx] * term
+    return term_sum
+
+
+@cache
+def make_lbs_torque_bounds_tile_partials_kernel(
+    single_root_body_idx: int,
+):
+    root_body_idx = int(single_root_body_idx)
+    if root_body_idx >= 0:
+
+        @wp.kernel(enable_backward=False, module=_TILED_KERNEL_MODULE)
+        @expose_kernel_name
+        def compute_lbs_torque_bounds_tile_partials_single_root_kernel(
+            transformed_waypoints: wp.array2d(dtype=wp.vec3),
+            body_pos: wp.array2d(dtype=wp.vec3),
+            normalized_body_quat: wp.array2d(dtype=wp.quat),
+            unit_force_magnitude: wp.array2d(dtype=wp.float32),
+            subtree_com: wp.array2d(dtype=wp.vec3),
+            cdof: wp.array3d(dtype=wp.float32),
+            torque_chunk_torque_idx: wp.array(dtype=wp.int32),
+            torque_chunk_group_start: wp.array(dtype=wp.int32),
+            torque_chunk_group_end: wp.array(dtype=wp.int32),
+            group_entry_start: wp.array(dtype=wp.int32),
+            group_entry_end: wp.array(dtype=wp.int32),
+            torque_active_segment_idx: wp.array(dtype=wp.int32),
+            torque_active_muscle_idx: wp.array(dtype=wp.int32),
+            apply_segment_start_idx: wp.array(dtype=wp.int32),
+            apply_segment_end_idx: wp.array(dtype=wp.int32),
+            active_attach_offsets: wp.array(dtype=wp.int32),
+            active_attach_body: wp.array(dtype=wp.int32),
+            active_attach_local: wp.array(dtype=wp.vec3),
+            active_attach_coeff_weight: wp.array(dtype=wp.float32),
+            waypoint_count: int,
+            root_dof_count: int,
+            partial_lower: wp.array2d(dtype=wp.float32),
+            partial_upper: wp.array2d(dtype=wp.float32),
+        ):
+            env_idx, chunk_idx, lane_idx = wp.tid()
+            torque_idx = torque_chunk_torque_idx[chunk_idx]
+            group_idx = torque_chunk_group_start[chunk_idx] + lane_idx
+            group_end = torque_chunk_group_end[chunk_idx]
+            full_torque_idx = torque_idx + root_dof_count
+            linear_cdof = wp.vec3(
+                cdof[env_idx, full_torque_idx, 3],
+                cdof[env_idx, full_torque_idx, 4],
+                cdof[env_idx, full_torque_idx, 5],
+            )
+            angular_cdof = wp.vec3(
+                cdof[env_idx, full_torque_idx, 0],
+                cdof[env_idx, full_torque_idx, 1],
+                cdof[env_idx, full_torque_idx, 2],
+            )
+            root_com = subtree_com[env_idx, wp.static(root_body_idx)]
+            torque_wp_base = torque_idx * waypoint_count
+            lower_total = float(0.0)
+            upper_total = float(0.0)
+            while group_idx < group_end:
+                entry_begin = group_entry_start[group_idx]
+                entry_end = group_entry_end[group_idx]
+                muscle_idx = torque_active_muscle_idx[entry_begin]
+                unit_force = unit_force_magnitude[env_idx, muscle_idx]
+                if unit_force != 0.0:
+                    group_sum = float(0.0)
+                    prev_end_wp = int(-1)
+                    prev_p_end = wp.vec3(0.0, 0.0, 0.0)
+                    prev_end_term = wp.vec3(0.0, 0.0, 0.0)
+                    for entry_idx in range(entry_begin, entry_end):
+                        segment_idx = torque_active_segment_idx[entry_idx]
+                        start_wp = apply_segment_start_idx[segment_idx]
+                        end_wp = apply_segment_end_idx[segment_idx]
+                        if start_wp == prev_end_wp:
+                            p_start = prev_p_end
+                            start_term = prev_end_term
+                        else:
+                            p_start = transformed_waypoints[env_idx, start_wp]
+                            start_offset_idx = torque_wp_base + start_wp
+                            start_term = _lbs_bounds_waypoint_term_single_root_wp(
+                                env_idx,
+                                linear_cdof,
+                                angular_cdof,
+                                root_com,
+                                body_pos,
+                                normalized_body_quat,
+                                active_attach_offsets[start_offset_idx],
+                                active_attach_offsets[start_offset_idx + 1],
+                                active_attach_body,
+                                active_attach_local,
+                                active_attach_coeff_weight,
+                            )
+                        p_end = transformed_waypoints[env_idx, end_wp]
+                        end_offset_idx = torque_wp_base + end_wp
+                        end_term = _lbs_bounds_waypoint_term_single_root_wp(
+                            env_idx,
+                            linear_cdof,
+                            angular_cdof,
+                            root_com,
+                            body_pos,
+                            normalized_body_quat,
+                            active_attach_offsets[end_offset_idx],
+                            active_attach_offsets[end_offset_idx + 1],
+                            active_attach_body,
+                            active_attach_local,
+                            active_attach_coeff_weight,
+                        )
+                        segment = p_end - p_start
+                        segment_length = wp.length(segment)
+                        if segment_length >= 1.0e-8:
+                            seg_dir = segment / segment_length
+                            group_sum = group_sum + wp.dot(
+                                start_term - end_term, seg_dir
+                            )
+                        prev_end_wp = end_wp
+                        prev_p_end = p_end
+                        prev_end_term = end_term
+                    group_total = unit_force * group_sum
+                    if group_total < 0.0:
+                        lower_total = lower_total + group_total
+                    else:
+                        upper_total = upper_total + group_total
+                group_idx = group_idx + wp.block_dim()
+
+            lower_tile = wp.tile(lower_total)
+            upper_tile = wp.tile(upper_total)
+            lower_sum = wp.tile_sum(lower_tile)
+            upper_sum = wp.tile_sum(upper_tile)
+            if lane_idx == 0:
+                partial_lower[env_idx, chunk_idx] = wp.tile_extract(lower_sum, 0)
+                partial_upper[env_idx, chunk_idx] = wp.tile_extract(upper_sum, 0)
+
+        return compute_lbs_torque_bounds_tile_partials_single_root_kernel
+
+    @wp.kernel(enable_backward=False, module=_TILED_KERNEL_MODULE)
+    @expose_kernel_name
+    def compute_lbs_torque_bounds_tile_partials_multi_root_kernel(
+        transformed_waypoints: wp.array2d(dtype=wp.vec3),
+        body_pos: wp.array2d(dtype=wp.vec3),
+        normalized_body_quat: wp.array2d(dtype=wp.quat),
+        unit_force_magnitude: wp.array2d(dtype=wp.float32),
+        subtree_com: wp.array2d(dtype=wp.vec3),
+        cdof: wp.array3d(dtype=wp.float32),
+        body_rootid: wp.array(dtype=wp.int32),
+        torque_chunk_torque_idx: wp.array(dtype=wp.int32),
+        torque_chunk_group_start: wp.array(dtype=wp.int32),
+        torque_chunk_group_end: wp.array(dtype=wp.int32),
+        group_entry_start: wp.array(dtype=wp.int32),
+        group_entry_end: wp.array(dtype=wp.int32),
+        torque_active_segment_idx: wp.array(dtype=wp.int32),
+        torque_active_muscle_idx: wp.array(dtype=wp.int32),
+        apply_segment_start_idx: wp.array(dtype=wp.int32),
+        apply_segment_end_idx: wp.array(dtype=wp.int32),
+        active_attach_offsets: wp.array(dtype=wp.int32),
+        active_attach_body: wp.array(dtype=wp.int32),
+        active_attach_local: wp.array(dtype=wp.vec3),
+        active_attach_coeff_weight: wp.array(dtype=wp.float32),
+        waypoint_count: int,
+        root_dof_count: int,
+        partial_lower: wp.array2d(dtype=wp.float32),
+        partial_upper: wp.array2d(dtype=wp.float32),
+    ):
+        env_idx, chunk_idx, lane_idx = wp.tid()
+        torque_idx = torque_chunk_torque_idx[chunk_idx]
+        group_idx = torque_chunk_group_start[chunk_idx] + lane_idx
+        group_end = torque_chunk_group_end[chunk_idx]
+        full_torque_idx = torque_idx + root_dof_count
+        linear_cdof = wp.vec3(
+            cdof[env_idx, full_torque_idx, 3],
+            cdof[env_idx, full_torque_idx, 4],
+            cdof[env_idx, full_torque_idx, 5],
+        )
+        angular_cdof = wp.vec3(
+            cdof[env_idx, full_torque_idx, 0],
+            cdof[env_idx, full_torque_idx, 1],
+            cdof[env_idx, full_torque_idx, 2],
+        )
+        torque_wp_base = torque_idx * waypoint_count
+        lower_total = float(0.0)
+        upper_total = float(0.0)
+        while group_idx < group_end:
+            entry_begin = group_entry_start[group_idx]
+            entry_end = group_entry_end[group_idx]
+            muscle_idx = torque_active_muscle_idx[entry_begin]
+            unit_force = unit_force_magnitude[env_idx, muscle_idx]
+            if unit_force != 0.0:
+                group_sum = float(0.0)
+                prev_end_wp = int(-1)
+                prev_p_end = wp.vec3(0.0, 0.0, 0.0)
+                prev_end_term = wp.vec3(0.0, 0.0, 0.0)
+                for entry_idx in range(entry_begin, entry_end):
+                    segment_idx = torque_active_segment_idx[entry_idx]
+                    start_wp = apply_segment_start_idx[segment_idx]
+                    end_wp = apply_segment_end_idx[segment_idx]
+                    if start_wp == prev_end_wp:
+                        p_start = prev_p_end
+                        start_term = prev_end_term
+                    else:
+                        p_start = transformed_waypoints[env_idx, start_wp]
+                        start_offset_idx = torque_wp_base + start_wp
+                        start_term = _lbs_bounds_waypoint_term_multi_root_wp(
+                            env_idx,
+                            linear_cdof,
+                            angular_cdof,
+                            body_pos,
+                            normalized_body_quat,
+                            subtree_com,
+                            body_rootid,
+                            active_attach_offsets[start_offset_idx],
+                            active_attach_offsets[start_offset_idx + 1],
+                            active_attach_body,
+                            active_attach_local,
+                            active_attach_coeff_weight,
+                        )
+                    p_end = transformed_waypoints[env_idx, end_wp]
+                    end_offset_idx = torque_wp_base + end_wp
+                    end_term = _lbs_bounds_waypoint_term_multi_root_wp(
+                        env_idx,
+                        linear_cdof,
+                        angular_cdof,
+                        body_pos,
+                        normalized_body_quat,
+                        subtree_com,
+                        body_rootid,
+                        active_attach_offsets[end_offset_idx],
+                        active_attach_offsets[end_offset_idx + 1],
+                        active_attach_body,
+                        active_attach_local,
+                        active_attach_coeff_weight,
+                    )
+                    segment = p_end - p_start
+                    segment_length = wp.length(segment)
+                    if segment_length >= 1.0e-8:
+                        seg_dir = segment / segment_length
+                        group_sum = group_sum + wp.dot(start_term - end_term, seg_dir)
+                    prev_end_wp = end_wp
+                    prev_p_end = p_end
+                    prev_end_term = end_term
+                group_total = unit_force * group_sum
+                if group_total < 0.0:
+                    lower_total = lower_total + group_total
+                else:
+                    upper_total = upper_total + group_total
+            group_idx = group_idx + wp.block_dim()
+
+        lower_tile = wp.tile(lower_total)
+        upper_tile = wp.tile(upper_total)
+        lower_sum = wp.tile_sum(lower_tile)
+        upper_sum = wp.tile_sum(upper_tile)
+        if lane_idx == 0:
+            partial_lower[env_idx, chunk_idx] = wp.tile_extract(lower_sum, 0)
+            partial_upper[env_idx, chunk_idx] = wp.tile_extract(upper_sum, 0)
+
+    return compute_lbs_torque_bounds_tile_partials_multi_root_kernel
 
 
 @wp.kernel(enable_backward=False)

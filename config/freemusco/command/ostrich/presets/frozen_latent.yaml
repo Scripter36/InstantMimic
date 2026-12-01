@@ -1,0 +1,23 @@
+# @package _global_
+# Ostrich frozen-latent command policy with activation control.
+env:
+  command_policy_mode: frozen_latent
+  low_level_checkpoint: null
+  low_level_residual_scale: 1.0
+  action:
+    type: activation
+    activation:
+      function: identity
+      clamp_in_env: true
+  muscle:
+    passive_force:
+      env: true
+      actor: false
+  observations:
+    phase: false
+    prior_mean: {}
+models:
+  actor:
+    distribution:
+      initial_log_std: 0.0
+      action_transform: none

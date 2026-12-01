@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from instantmimic.envs.direct_rl_env_cfg import (
     DirectRLEnvCfg,
@@ -48,7 +49,6 @@ class AntEnvCfg(DirectRLEnvCfg):
     dof_vel_scale: float = 0.2
     death_cost: float = -2.0
     termination_height: float = 0.31
-    angular_velocity_scale: float = 1.0
     contact_force_scale: float = 0.1
 
     use_cuda_graph: bool = True
@@ -57,3 +57,6 @@ class AntEnvCfg(DirectRLEnvCfg):
     use_optimized_kernel: bool = True
     use_native_task_kernels: bool = True
     log_dir: str = ""
+
+    observations: dict[str, Any] = field(default_factory=dict)
+    schema_version: int = 2

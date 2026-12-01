@@ -11,6 +11,7 @@
     "data/snu_humanoid/motions/single/lafan_jump.bvh": "Prepare the named motion locally under its source dataset terms; see docs/guides/muscle-control.md.",
     "data/snu_humanoid/motions/single/lafan_run.bvh": "Prepare the named motion locally under its source dataset terms; see docs/guides/muscle-control.md.",
     "data/snu_humanoid/motions/single/lafan_walk.bvh": "Prepare the named motion locally under its source dataset terms; see docs/guides/muscle-control.md.",
-    "data/humanoid/motions/amass/phc_train/**/*.npz": "Prepare original AMASS locally with the CPU package; see docs/data/amass-retargeting.md."
+    "data/humanoid/motions/amass/phc_train/**/*.npz": "Prepare original AMASS locally with the CPU package; see docs/data/amass-retargeting.md.",
+    "data/snu_humanoid/motions/lafan/*.bvh": "Obtain LaFAN1 under its dataset terms, retarget the clips to the SNU humanoid skeleton, and place the retargeted BVH files in data/snu_humanoid/motions/lafan/."
   }
 }

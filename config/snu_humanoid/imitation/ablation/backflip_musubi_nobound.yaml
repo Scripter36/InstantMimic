@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+- /snu_humanoid/imitation/backflip_musubi@_global_
+- _self_
+trainer:
+  max_iterations: 4000
+experiment:
+  directory: snu_humanoid/imitation/ablation/backflip_musubi_nobound
+  write_interval: 10
+  episode_metrics_interval: 10
+  writer_max_queue: 256
+  writer_flush_secs: 120
+agent:
+  activation_bounds: null

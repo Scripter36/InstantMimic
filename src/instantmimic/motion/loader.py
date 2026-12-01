@@ -4,7 +4,7 @@ import pickle
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import mujoco
 import numpy as np
@@ -34,10 +34,16 @@ from instantmimic.utils.project_paths import resolve_cache_path, resolve_project
 
 _LOGGER = logging.getLogger(__name__)
 _H5_QVEL_CACHE_CONTRACT_VERSION = 1
-_MOTION_SAMPLING_CACHE_CONTRACT_VERSION = 1
+# 3: under every loop kind, a clip that does not wrap repeats its last velocity
+# interval at the final frame, and a smoothed BVH or MimicKit clip derives it
+# across the seam.
+_MOTION_SAMPLING_CACHE_CONTRACT_VERSION = 3
 # 1: every source rests unrecorded passive coordinates at qpos0; earlier
 # BVH and body-space MimicKit payloads left them at zero.
 _PASSIVE_REST_CACHE_CONTRACT_VERSION = 1
+
+type MotionLoopKind = Literal["auto", "wrap", "clamp"]
+type MotionVelocitySource = Literal["derive", "prefer_recorded"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +72,8 @@ class MotionLoadOptions:
     smooth_cycle: bool = False
     smooth_cycle_blend_frames: int = 30
     smooth_cycle_mode: str = "tail_warp"
+    loop_kind: MotionLoopKind | None = None
+    velocity_source: MotionVelocitySource = "prefer_recorded"
     root_auto_calibration: bool = False
     # Model qpos and DOF addresses of the character (root and joints;
     # instantmimic.envs.dof_roles); the remaining coordinates are passive. Every
@@ -108,6 +116,10 @@ class MotionLoadOptions:
         metadata["motion_sampling_contract_version"] = (
             _MOTION_SAMPLING_CACHE_CONTRACT_VERSION
         )
+        if self.loop_kind is not None:
+            metadata["loop_kind"] = self.loop_kind
+        if self.velocity_source != "prefer_recorded":
+            metadata["velocity_source"] = self.velocity_source
         if self.character_coordinates is not None:
             metadata["passive_rest_contract_version"] = (
                 _PASSIVE_REST_CACHE_CONTRACT_VERSION
@@ -1324,12 +1336,41 @@ def _require_tracked_mimickit_frames(
         )
 
 
+def _motion_wraps(kind: MotionLoopKind | None, source_wraps: bool) -> bool:
+    return source_wraps if kind in (None, "auto") else kind == "wrap"
+
+
+def _final_velocity_extrapolates(*, wraps: bool, authored: bool) -> bool:
+    """A clip that does not wrap has an open end: its final velocity repeats the
+    last interval. A wrapping clip keeps the authored endpoint policy."""
+    return authored or not wraps
+
+
+def resolve_motion_loop_kind(
+    motion_file: str, kind: MotionLoopKind
+) -> Literal["wrap", "clamp"]:
+    """Resolve a clip's seam from its authored or recorded loop kind."""
+    if kind != "auto":
+        return kind
+    path = resolve_project_path(motion_file)
+    if path.suffix.lower() == ".pkl":
+        with path.open("rb") as handle:
+            loop_mode = pickle.load(handle).get("loop_mode", 1)
+    elif path.suffix.lower() == ".npz":
+        with np.load(path, allow_pickle=False) as payload:
+            loop_mode = payload.get("loop_mode", 1)
+    else:
+        return "wrap"
+    return "wrap" if int(loop_mode) == 1 else "clamp"
+
+
 def _estimate_mimickit_payload_frame_count(
     in_dict: dict[str, object],
     *,
     motion_path: Path,
     target_dt: float,
     smooth_cycle: bool,
+    loop_kind: MotionLoopKind | None,
 ) -> int:
     frames = np.asarray(in_dict.get("frames", []))
     if frames.ndim != 2 or frames.shape[0] < 2:
@@ -1344,7 +1385,7 @@ def _estimate_mimickit_payload_frame_count(
         raise ValueError(f"Invalid MimicKit fps: {source_fps} in {motion_path}")
     frame_count = int(frames.shape[0])
     loop_mode = int(in_dict.get("loop_mode", 1))
-    if loop_mode == 1 and smooth_cycle and frame_count > 2:
+    if _motion_wraps(loop_kind, loop_mode == 1) and smooth_cycle and frame_count > 2:
         frame_count -= 1
     return _resampled_frame_count(
         frame_count=frame_count,
@@ -1358,6 +1399,7 @@ def estimate_loaded_motion_frame_count(
     *,
     target_dt: float,
     smooth_cycle: bool = False,
+    loop_kind: MotionLoopKind | None = None,
 ) -> int:
     """Estimate the loaded frame count for a motion file.
 
@@ -1378,6 +1420,7 @@ def estimate_loaded_motion_frame_count(
             motion_path=motion_path,
             target_dt=float(target_dt),
             smooth_cycle=smooth_cycle,
+            loop_kind=loop_kind,
         )
 
     if motion_ext == ".npz":
@@ -1388,6 +1431,7 @@ def estimate_loaded_motion_frame_count(
             motion_path=motion_path,
             target_dt=float(target_dt),
             smooth_cycle=smooth_cycle,
+            loop_kind=loop_kind,
         )
 
     if motion_ext in {".h5", ".hdf5"}:
@@ -1576,7 +1620,15 @@ def load_mimickit_motion_payload(
     source_dt = 1.0 / source_fps
     control_dt = float(target_dt)
 
-    loop_mode = int(in_dict.get("loop_mode", 1))
+    wraps = _motion_wraps(options.loop_kind, int(in_dict.get("loop_mode", 1)) == 1)
+    # Under `auto` the seam options apply per clip: a clip whose header clamps
+    # keeps its open end, so one playlist may mix wrapping and clamped clips.
+    if options.loop_kind == "clamp" and (
+        smooth_cycle or loop_boundary_vel_from_first_frame
+    ):
+        raise ValueError(
+            f"{motion_file}: env.motion.loop smoothing and seam velocity require a wrap clip"
+        )
 
     frames_t = torch.as_tensor(frames, device=device, dtype=torch.float32)
     root_pos = frames_t[:, 0:3] * float(motion_scale)
@@ -1689,7 +1741,7 @@ def load_mimickit_motion_payload(
     qpos_np_for_loop = qpos.detach().cpu().numpy().astype(np.float64, copy=False)
     loop_root_quat_np = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
     loop_root_pos_np = np.zeros(3, dtype=np.float64)
-    if loop_mode == 1:
+    if wraps:
         qpos = _canonicalize_loop_qpos_source(
             qpos=qpos,
             model=model,
@@ -1707,16 +1759,18 @@ def load_mimickit_motion_payload(
     )
     frame_count = int(qpos.shape[0])
     qpos_np_for_loop = qpos.detach().cpu().numpy().astype(np.float64, copy=False)
-    if loop_mode == 1:
+    if wraps:
         loop_root_quat_np, loop_root_pos_np = _compute_loop_root_transform_np(
             qpos_np_for_loop, root_qpos_adr
         )
 
     boundary_from_first = False
-    boundary_extrapolate = True
-    if loop_mode == 1:
+    boundary_extrapolate = _final_velocity_extrapolates(wraps=wraps, authored=False)
+    if wraps:
         boundary_from_first = loop_boundary_vel_from_first_frame
         boundary_extrapolate = loop_boundary_vel_extrapolate
+        # A smoothed wrapping clip is continuous across its seam, so its final
+        # velocity is the seam derivative under every loop kind.
         if smooth_cycle:
             boundary_from_first = True
             boundary_extrapolate = False
@@ -2107,7 +2161,10 @@ def load_h5_file(
         )
 
     frame_count = int(qpos.shape[0])
-    if has_free_root:
+    if options.loop_kind == "clamp":
+        loop_root_quat_np = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        loop_root_pos_np = np.zeros(3, dtype=np.float64)
+    elif has_free_root:
         qpos_np64 = qpos.detach().cpu().numpy().astype(np.float64, copy=False)
         loop_root_quat_np, loop_root_pos_np = _compute_loop_root_transform_np(
             qpos_np64, root_qpos_adr
@@ -2124,7 +2181,11 @@ def load_h5_file(
                 root_quat_np,
             )
         )
-    if qvel_np is not None and not qpos_modified:
+    if (
+        options.velocity_source == "prefer_recorded"
+        and qvel_np is not None
+        and not qpos_modified
+    ):
         if resampled_qpos:
             qvel = _resample_h5_qvel_frames(
                 qvel_np,
@@ -2135,7 +2196,11 @@ def load_h5_file(
         else:
             qvel = torch.tensor(qvel_np, dtype=torch.float32, device=device)
     else:
-        if qvel_np is not None and qpos_modified:
+        if (
+            options.velocity_source == "prefer_recorded"
+            and qvel_np is not None
+            and qpos_modified
+        ):
             _LOGGER.warning(
                 "Ignoring measured HDF5 qvel after qpos transformation; "
                 "recomputing qvel from transformed qpos for %s.",
@@ -2149,7 +2214,10 @@ def load_h5_file(
             loop_root_quat=loop_root_quat_np,
             loop_root_pos=loop_root_pos_np,
             loop_boundary_vel_from_first_frame=loop_boundary_vel_from_first_frame,
-            loop_boundary_vel_extrapolate=loop_boundary_vel_extrapolate,
+            loop_boundary_vel_extrapolate=_final_velocity_extrapolates(
+                wraps=options.loop_kind != "clamp",
+                authored=loop_boundary_vel_extrapolate,
+            ),
         )
 
     reference_payload = materialize_mujoco_reference_payload(
@@ -2699,13 +2767,19 @@ def _load_motion_file_uncached(
     frame_count = int(qpos.shape[0])
     control_dt = float(target_dt)
     qpos_np_for_loop = qpos.detach().cpu().numpy().astype(np.float64, copy=False)
-    loop_root_quat_np, loop_root_pos_np = _compute_loop_root_transform_np(
-        qpos_np_for_loop, root_qpos_adr
-    )
+    if options.loop_kind == "clamp":
+        loop_root_quat_np = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        loop_root_pos_np = np.zeros(3, dtype=np.float64)
+    else:
+        loop_root_quat_np, loop_root_pos_np = _compute_loop_root_transform_np(
+            qpos_np_for_loop, root_qpos_adr
+        )
 
     # Canonical generalized velocity from qpos (MuJoCo diff, cyclic boundary).
     boundary_from_first = loop_boundary_vel_from_first_frame
-    boundary_extrapolate = loop_boundary_vel_extrapolate
+    boundary_extrapolate = _final_velocity_extrapolates(
+        wraps=options.loop_kind != "clamp", authored=loop_boundary_vel_extrapolate
+    )
     if smooth_cycle:
         # In smooth_cycle mode, always use cyclic boundary diff from first-next pose.
         boundary_from_first = True
@@ -2816,7 +2890,13 @@ def load_bvh_file(
     cache_mode: str = "off",
     character_coordinates: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     rest_bodies: Sequence[str] = (),
+    loop_kind: MotionLoopKind | None = None,
+    velocity_source: MotionVelocitySource = "prefer_recorded",
 ):
+    if loop_kind == "clamp" and (smooth_cycle or loop_boundary_vel_from_first_frame):
+        raise ValueError(
+            "env.motion.loop smoothing and seam velocity require a wrap clip"
+        )
     # Before the cache lookup, not inside the uncached loader: a cache entry
     # written before this check existed is still eligible, so validating later
     # let `cache_mode=auto` return the uncalibrated motion the check refuses
@@ -2852,6 +2932,8 @@ def load_bvh_file(
         root_auto_calibration=root_auto_calibration,
         character_coordinates=character_coordinates,
         rest_bodies=tuple(str(name) for name in rest_bodies),
+        loop_kind=loop_kind,
+        velocity_source=velocity_source,
     )
     motion_path = resolve_project_path(motion_file)
     cache_root = resolve_cache_path(cache_dir or "motion_cache")

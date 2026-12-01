@@ -48,7 +48,6 @@ class FreemuscoImitationEnvCfg(DirectRLEnvCfg):
     fixed_motion_idx: int | None = None
     start_frame_idx: int = 0
     smooth_cycle_blend_frames: int = 30
-    include_phase_in_policy_obs: bool = True
     reward: dict[str, Any] = field(
         default_factory=lambda: {
             "alive": 0.05,
@@ -76,14 +75,14 @@ class FreemuscoImitationEnvCfg(DirectRLEnvCfg):
     )
     loop_boundary_vel_extrapolate: bool = False
     loop_boundary_vel_from_first_frame: bool = False
-    smooth_cycle: bool = True
+    smooth_cycle: bool = False
+    motion_velocity_source: str = "prefer_recorded"
     velocity_reward_seam_fade_frames: int = 0
     imitation_reward_threshold: float = 0.01
     deterministic_reset: bool = False
     random_init: bool = True
     ghost_offset: list[float] = field(default_factory=lambda: [0.0, 1.5, 0.0])
 
-    include_muscle_observation_blocks: bool = True
     action: dict[str, Any] = field(
         default_factory=lambda: {
             "type": "mujoco_activation",
@@ -94,3 +93,4 @@ class FreemuscoImitationEnvCfg(DirectRLEnvCfg):
     observations: dict[str, Any] = field(default_factory=dict)
     activation_visualization: dict[str, Any] = field(default_factory=dict)
     character_render_mode: str = "mesh"
+    schema_version: int = 2

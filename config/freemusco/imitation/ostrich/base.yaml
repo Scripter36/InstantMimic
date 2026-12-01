@@ -13,8 +13,8 @@ env:
   motion_clip: cyclic
   motion_data_dir: data/freemusco/animal/ostrich/mocap
   smooth_cycle_blend_frames: 6
-  include_muscle_observation_blocks: false
-  include_heading_frame_body_state_obs: true
+  observations:
+    muscle_state: false
   imitation_profile:
     root_body_name: ostrich
     head_body_name: head

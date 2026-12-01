@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
 import logging
 import math
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ import warp as wp
 
 from instantmimic.rl.agent_protocol import CheckpointRestoreMetadata
 from instantmimic.rl.initial_state import InitialStateSpec
-from instantmimic.rl.models.actor_critic import ActorCritic
+from instantmimic.rl.models.actor_critic import ActorCritic, LbsForceCache
 from instantmimic.rl.normalization import (
     RslRlEmpiricalNormalization,
     RunningStandardScaler,
@@ -29,17 +30,26 @@ from instantmimic.rl.optimizers import (
     CapturableMuon,
     HybridMuonAdamW,
     build_optimizer,
+    optimizer_step_if_finite,
+    optimizer_step_parallel_muon_if_finite,
+    parallel_muon_branch_count,
     prepare_optimizer_state,
     resolve_optimizer_name,
     validate_graph_optimizer_constraints,
 )
 from instantmimic.rl.sampling import fill_gaussian_noise_kernel, increment_seed_kernel
 from instantmimic.rl.update_compile import full_update_compile_enabled
-from instantmimic.utils.network_precision import network_matmul_precision
+from instantmimic.utils.cuda_device_tuning import should_force_template_epilogue_fusion
+from instantmimic.utils.network_precision import (
+    configure_inductor_tf32,
+    network_matmul_precision,
+)
 from instantmimic.utils.policy_mean_contract import register_policy_mean_methods
 from instantmimic.utils.startup_profiler import StartupProfiler
 from instantmimic.utils.torch_warp_capture import (
     capture_warp_graph,
+    stream_handle,
+    suspend_gc_for_cuda_graph_capture,
     warp_stream_from_torch,
 )
 
@@ -51,6 +61,111 @@ _LOGGER = logging.getLogger(__name__)
 _LR_SCHEDULE_CONSTANT_NAMES = ("kl_high", "kl_low", "factor", "min_lr", "max_lr")
 
 _UPDATE_KL_METRIC_INDEX = 4
+
+
+def _unwrap_no_grad_decorator(func: Any) -> tuple[Any, bool]:
+    """Unwrap ``@torch.no_grad()`` so ``torch.compile`` sees the inner function code object."""
+    wrapped = getattr(func, "__wrapped__", None)
+    code = getattr(func, "__code__", None)
+    if (
+        wrapped is not None
+        and code is not None
+        and code.co_name == "no_grad"
+        and code.co_filename.endswith("_contextlib.py")
+    ):
+        return wrapped, True
+    return func, False
+
+
+def _network_max_linear_width(network: Any) -> int | None:
+    if network is None or not hasattr(network, "modules"):
+        return None
+    max_width = 0
+    for module in network.modules():
+        if isinstance(module, nn.Linear):
+            max_width = max(max_width, int(module.out_features))
+    return max_width if max_width > 0 else None
+
+
+def _resolve_minibatch_compile_options(
+    mode: str,
+    *,
+    batch_size: int,
+    device_type: str,
+    device: Any = None,
+    max_hidden_dim: int | None = None,
+    elem_bytes: int = 2,
+) -> dict[str, Any] | None:
+    """Force Triton template epilogue fusion when minibatch activations exceed L2.
+
+    When minibatch activations consume a large fraction of the GPU's L2 cache,
+    Inductor's single-choice ``benchmark_template_fusion`` probe can spuriously
+    reject fusing activation epilogues (e.g. SiLU / SiLU backward) into Triton
+    GEMM templates, causing extra HBM round-trips. Expanding the mode options
+    with ``benchmark_template_fusion=False`` keeps those epilogues fused.
+    """
+    if device_type != "cuda" or "max-autotune" not in str(mode):
+        return None
+    if not should_force_template_epilogue_fusion(
+        batch_size=batch_size,
+        device=device,
+        max_hidden_dim=max_hidden_dim,
+        elem_bytes=elem_bytes,
+    ):
+        return None
+    inductor = getattr(torch, "_inductor", None)
+    list_mode_options = getattr(inductor, "list_mode_options", None)
+    if not callable(list_mode_options):
+        return None
+    try:
+        mode_options = list_mode_options(str(mode))
+    except (KeyError, ValueError):
+        return None
+    if not isinstance(mode_options, Mapping):
+        return None
+    resolved = dict(mode_options)
+    resolved["benchmark_template_fusion"] = False
+    return resolved
+
+
+def _compile_bound_method(
+    method: Any,
+    *,
+    mode: str,
+    dynamic: bool = False,
+    options: Mapping[str, Any] | None = None,
+) -> Any:
+    """Compile a bound method without sharing Dynamo's ``wrap_inline.inner`` cache.
+
+    ``@torch.no_grad()`` wrappers live in ``torch.utils._contextlib`` (a Dynamo
+    skipfile), so ``torch.compile`` routes every decorated method through the
+    same ``external_utils.wrap_inline.inner`` frame (default
+    ``cache_size_limit=8``). Unwrapping ``@torch.no_grad()`` before compiling
+    and re-applying it outside gives every method an independent Dynamo cache.
+    """
+    compile_kwargs: dict[str, Any] = {"dynamic": dynamic}
+    if options is not None:
+        compile_kwargs["options"] = dict(options)
+    else:
+        compile_kwargs["mode"] = mode
+    func = getattr(method, "__func__", None)
+    owner = getattr(method, "__self__", None)
+    if func is not None and owner is not None:
+        inner_func, had_no_grad = _unwrap_no_grad_decorator(func)
+        if not had_no_grad:
+            return torch.compile(method, **compile_kwargs)
+        compiled_func = torch.compile(inner_func, **compile_kwargs)
+        if compiled_func is inner_func:
+            return method
+        if not callable(compiled_func):
+            return compiled_func
+        bound = functools.partial(compiled_func, owner)
+        return torch.no_grad()(bound) if had_no_grad else bound
+    inner_fn, had_no_grad = _unwrap_no_grad_decorator(method)
+    compiled = torch.compile(inner_fn, **compile_kwargs)
+    if not callable(compiled):
+        return compiled
+    return torch.no_grad()(compiled) if had_no_grad else compiled
 
 
 def _nonfinite_update_metric_items(
@@ -77,6 +192,68 @@ def _validate_minibatch_partition(
             f"{label} flat size ({flat_size}) must be divisible by `mini_batches` ({mini_batches}); otherwise PPO would drop {remainder} sample(s)."
         )
     return batch_size
+
+
+def _muscle_dynamics_lbs_rollout_force_cache_step_view(
+    cache: torch.Tensor,
+    *,
+    rollouts: int,
+    num_envs: int,
+    step: int,
+) -> torch.Tensor:
+    return cache.view(int(rollouts), int(num_envs), cache.shape[-1])[int(step)]
+
+
+def gather_muscle_dynamics_lbs_minibatch_force_cache(
+    source_unit_force: torch.Tensor,
+    source_passive_force: torch.Tensor,
+    permutation: torch.Tensor,
+    batch_slice: slice,
+    out_unit_force: torch.Tensor,
+    out_passive_force: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    batch_permutation = permutation[batch_slice]
+    torch.index_select(
+        source_unit_force,
+        0,
+        batch_permutation,
+        out=out_unit_force,
+    )
+    torch.index_select(
+        source_passive_force,
+        0,
+        batch_permutation,
+        out=out_passive_force,
+    )
+    return out_unit_force, out_passive_force
+
+
+def select_muscle_dynamics_lbs_minibatch_force_cache(
+    source_unit_force: torch.Tensor,
+    source_passive_force: torch.Tensor,
+    *,
+    shuffle_mode: str,
+    permutation: torch.Tensor | None,
+    batch_slice: slice,
+    out_unit_force: torch.Tensor | None,
+    out_passive_force: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if shuffle_mode == "off":
+        return source_unit_force[batch_slice], source_passive_force[batch_slice]
+    if permutation is None:
+        raise ValueError(
+            f"shuffle_mode={shuffle_mode!r} requires a minibatch permutation."
+        )
+    if out_unit_force is None or out_passive_force is None:
+        raise ValueError("Shuffled LBS force cache selection requires output buffers.")
+    return gather_muscle_dynamics_lbs_minibatch_force_cache(
+        source_unit_force,
+        source_passive_force,
+        permutation,
+        batch_slice,
+        out_unit_force,
+        out_passive_force,
+    )
 
 
 _UPDATE_SUMMARY_KEYS = (
@@ -166,6 +343,66 @@ def _update_lr_tensor_kernel(
     elif kl < kl_threshold * 0.5:
         lr = wp.min(lr * lr_factor, max_lr)
     lr_value[0] = lr
+
+
+_PREPARE_TIMEOUT_BOOTSTRAP_MASK_SNIPPET = r"""
+#if defined(__CUDA_ARCH__)
+int any_active = 0;
+for (int i = tid; i < num_envs; i += 256) {
+    const float m = timeout_mask_in.data[i];
+    out_mask.data[i] = m;
+    out_values.data[i] = 0.0f;
+    if (!(m <= 0.0f)) {
+        any_active = 1;
+    }
+}
+any_active = __any_sync(0xffffffffu, any_active != 0) ? 1 : 0;
+__shared__ int s_any[8];
+const int warp = tid >> 5;
+const int lane = tid & 31;
+if (lane == 0) {
+    s_any[warp] = any_active;
+}
+__syncthreads();
+if (tid < 8) {
+    int w = s_any[tid];
+    w = __any_sync(0xffu, w != 0) ? 1 : 0;
+    if (tid == 0) {
+        out_has_timeout.data[0] = w;
+    }
+}
+#endif
+"""
+
+
+@wp.func_native(snippet=_PREPARE_TIMEOUT_BOOTSTRAP_MASK_SNIPPET)
+def _prepare_timeout_bootstrap_mask_native(
+    timeout_mask_in: wp.array(dtype=wp.float32),
+    out_mask: wp.array(dtype=wp.float32),
+    out_values: wp.array(dtype=wp.float32),
+    out_has_timeout: wp.array(dtype=wp.int32),
+    num_envs: int,
+    tid: int,
+): ...
+
+
+@wp.kernel(enable_backward=False)
+def _prepare_timeout_bootstrap_mask_kernel(
+    timeout_mask_in: wp.array(dtype=wp.float32),
+    out_mask: wp.array(dtype=wp.float32),
+    out_values: wp.array(dtype=wp.float32),
+    out_has_timeout: wp.array(dtype=wp.int32),
+    num_envs: int,
+):
+    tid = wp.tid()
+    _prepare_timeout_bootstrap_mask_native(
+        timeout_mask_in,
+        out_mask,
+        out_values,
+        out_has_timeout,
+        num_envs,
+        tid,
+    )
 
 
 class RolloutBuffer:
@@ -331,6 +568,7 @@ class PPOAgent:
         return (
             float(self.network_kwargs.get("activation_regularization_weight", 0.0))
             > 0.0
+            or float(self.network_kwargs.get("activation_bound_loss_weight", 0.0)) > 0.0
         )
 
     def _extra_update_metric_count(self) -> int:
@@ -439,6 +677,7 @@ class PPOAgent:
         network_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         self.device = torch.device(device)
+        configure_inductor_tf32(self.device)
         self.obs_dim = obs_dim
         self.act_dim = act_dim
         self.num_envs = num_envs
@@ -575,6 +814,19 @@ class PPOAgent:
                 )
             with init_profiler.phase("network_construct"):
                 self.network = self.network_cls(**network_init_kwargs)
+                self.obs_main_dim = self.obs_dim - int(
+                    getattr(self.network, "obs_context_dim", 0)
+                )
+                self._musubi_replay_activation = None
+                self._musubi_replay_delta = None
+                if "muscle_dynamics_spec" in self.network_kwargs:
+                    muscle_count = self.network.muscle_dynamics_layer.muscle_count
+                    self._musubi_replay_activation = torch.zeros(
+                        (self.num_envs, muscle_count), device=self.device
+                    )
+                    self._musubi_replay_delta = torch.zeros(
+                        (self.num_envs, self.act_dim), device=self.device
+                    )
                 if actor_output_initialization_std is not None:
                     initialize_actor_output = getattr(
                         self.network, "initialize_actor_output", None
@@ -759,6 +1011,12 @@ class PPOAgent:
             )
             > 0.0
         )
+        self._compile_mode = compile_mode
+        self._compile_enabled = bool(compile and hasattr(torch, "compile"))
+        self._compile_full_update = full_update_compile_enabled(
+            compile_enabled=self._compile_enabled,
+            update_graph_enabled=self._use_update_graph,
+        )
         with init_profiler.phase("optimizer_init"):
             optimizer_kwargs = dict(optimizer_kwargs or {})
             self._validate_graph_optimizer_constraints(optimizer_kwargs)
@@ -794,6 +1052,16 @@ class PPOAgent:
             self.network, "evaluate_with_aux_and_std_stats_into", None
         )
         self._act_into_fn = self.network.act_into
+        self._evaluate_old_policy_log_probs_fn = (
+            self.network.evaluate_old_policy_log_probs
+            if getattr(self.network, "actor_only_old_policy_refresh", False)
+            else None
+        )
+        self._critic_values_into_fn = (
+            self.network.critic_values_into
+            if getattr(self.network, "supports_critic_only_bootstrap", False)
+            else None
+        )
         self._uses_pre_squash_action_replay = bool(
             getattr(self.network, "squash_actions", False)
         )
@@ -855,12 +1123,6 @@ class PPOAgent:
             getattr(self.network, "_use_standard_policy_fast_path", False)
             and (not self._update_uses_aux_evaluate)
         )
-        self._compile_enabled = bool(compile and hasattr(torch, "compile"))
-        self._compile_mode = compile_mode
-        self._compile_full_update = full_update_compile_enabled(
-            compile_enabled=self._compile_enabled,
-            update_graph_enabled=self._use_update_graph,
-        )
         self._compiled_update_uses_return_path = False
         self._compiled_update_capture_prewarmed = False
         self._compiled_model_functions_warmed = False
@@ -872,23 +1134,45 @@ class PPOAgent:
                     "use_update_graph=true with compile=true: enabling torch.compile alongside captured PPO update graphs."
                 )
             if self._compile_enabled:
-                self._evaluate_with_std_fn = torch.compile(
+                self._evaluate_with_std_fn = _compile_bound_method(
                     self.network.evaluate_with_std_stats,
                     mode=compile_mode,
                     dynamic=False,
                 )
                 self._compiled_update_uses_return_path = True
                 if self._update_uses_aux_evaluate:
-                    self._evaluate_with_aux_std_fn = torch.compile(
+                    self._evaluate_with_aux_std_fn = _compile_bound_method(
                         getattr(
                             self.network, "evaluate_with_aux_losses_and_std_stats", None
                         ),
                         mode=compile_mode,
                         dynamic=False,
                     )
-                self._act_into_fn = torch.compile(
+                self._act_into_fn = _compile_bound_method(
                     self.network.act_into, mode=compile_mode, dynamic=False
                 )
+                if self._critic_values_into_fn is not None:
+                    self._critic_values_into_fn = _compile_bound_method(
+                        self._critic_values_into_fn, mode=compile_mode
+                    )
+        self._default_act_into_fn = self._act_into_fn
+        self._actor_act_into_fn = None
+        self._act_critic_stream = None
+        actor_act_into = getattr(self.network, "actor_act_into", None)
+        if (
+            self.device.type == "cuda"
+            and self._critic_values_into_fn is not None
+            and callable(actor_act_into)
+            and self.num_envs
+            * sum(param.numel() for param in self.network.trunk.parameters())
+            >= 2_000_000_000
+        ):
+            self._actor_act_into_fn = (
+                _compile_bound_method(actor_act_into, mode=compile_mode)
+                if self._compile_enabled
+                else actor_act_into
+            )
+            self._act_critic_stream = torch.cuda.Stream(device=self.device)
         if self._compile_enabled:
             with init_profiler.phase("warmup_model_compile"):
                 # act_into warmup needs the rollout buffer and policy workspace,
@@ -907,7 +1191,7 @@ class PPOAgent:
             )
             self.obs_scaler = self._build_preprocessor(
                 state_preprocessor,
-                self.obs_dim,
+                self.obs_main_dim,
                 self._observation_preprocessor_kwargs(
                     state_preprocessor, state_preprocessor_kwargs
                 ),
@@ -925,12 +1209,21 @@ class PPOAgent:
                 device=self.device,
             )
         with init_profiler.phase("compile_update_wrapper_setup"):
+            self._rollout_obs_scale_eval_into_fn = (
+                _compile_bound_method(self._obs_scale_eval_into, mode=compile_mode)
+                if self._compile_enabled and self.device.type == "cuda"
+                else None
+            )
             self._obs_scale_eval_into_fn = self._obs_scale_eval_into
             self._obs_scale_update_into_fn = self._obs_scale_update_into
+            self._obs_scale_transition_into_fn = self._obs_scale_transition_into
             self._prepare_update_views_fn = self._prepare_update_views
             self._prepare_update_views_post_bootstrap_fn = (
                 self._prepare_update_views_post_bootstrap_compiled
             )
+            self._parallel_update_found_inf: torch.Tensor | None = None
+            self._parallel_optimizer_streams: list[torch.cuda.Stream] = []
+            self._parallel_adamw_step_fn: Callable[[torch.Tensor], None] | None = None
             self._run_update_minibatch_fn = self._run_update_minibatch
             self._evaluate_old_policy_minibatch_fn = self._evaluate_old_policy_minibatch
             self._compiled_update_wrappers_ready = False
@@ -956,6 +1249,44 @@ class PPOAgent:
             self._timeout_bootstrap_dropped = torch.zeros_like(
                 self.buffer.rewards, dtype=torch.bool
             )
+            self._timeout_bootstrap_any_flag = torch.zeros(
+                1, dtype=torch.int32, device=self.device
+            )
+            self._timeout_bootstrap_any_flag_wp = (
+                wp.from_torch(self._timeout_bootstrap_any_flag, dtype=wp.int32)
+                if self.device.type == "cuda"
+                else None
+            )
+            self._timeout_bootstrap_mask_step_wp = (
+                [
+                    wp.from_torch(
+                        self._timeout_bootstrap_mask[step_idx].reshape(self.num_envs),
+                        dtype=wp.float32,
+                    )
+                    for step_idx in range(self.rollouts)
+                ]
+                if self.device.type == "cuda"
+                else None
+            )
+            self._timeout_bootstrap_values_step_wp = (
+                [
+                    wp.from_torch(
+                        self._timeout_bootstrap_values[step_idx].reshape(self.num_envs),
+                        dtype=wp.float32,
+                    )
+                    for step_idx in range(self.rollouts)
+                ]
+                if self.device.type == "cuda"
+                else None
+            )
+            self._timeout_bootstrap_child_graphs: list[Any | None] | None = None
+            self._timeout_bootstrap_child_graph_key: tuple[Any, ...] | None = None
+            self._timeout_bootstrap_child_graph_pool: Any | None = None
+            if self.device.type == "cuda":
+                wp.load_module(
+                    module=_prepare_timeout_bootstrap_mask_kernel.module,
+                    device=wp.get_device(str(self.device)),
+                )
             self.store_time_limit_bootstrap_mask = self._store_time_limit_bootstrap_mask
             self.store_time_limit_bootstrap_values = (
                 self._store_time_limit_bootstrap_values
@@ -972,7 +1303,31 @@ class PPOAgent:
                 if self.device.type == "cuda"
                 else None
             )
+        with init_profiler.phase("muscle_dynamics_lbs_update_cache_alloc"):
+            self._allocate_muscle_dynamics_lbs_force_cache()
         with init_profiler.phase("shuffle_workspace_alloc"):
+            self._update_obs_dtype = (
+                torch.bfloat16
+                if self.device.type == "cuda"
+                and self.precision is None
+                and self._use_mixed_precision
+                and self._amp_dtype == torch.bfloat16
+                and getattr(self.network, "policy_mlp_dtype", None) is None
+                and getattr(self.network, "supports_aligned_padded_obs", False)
+                and self.buffer.policy_obs is None
+                else torch.float32
+            )
+            self._update_obs_width = (
+                ((self.obs_dim + 7) // 8) * 8
+                if self._use_update_graph
+                and getattr(self.network, "supports_aligned_padded_obs", False)
+                and self.buffer.policy_obs is None
+                else self.obs_dim
+            )
+            self._unified_transition_obs_scaling = bool(
+                self._use_transition_aux_regularization
+                and self.buffer.policy_obs is None
+            )
             self._shuffle_permutation_count = (
                 self.learning_epochs
                 if self.shuffle_mode == "per_epoch"
@@ -996,7 +1351,12 @@ class PPOAgent:
                 else None
             )
             self._epoch_shuffled_obs = (
-                torch.empty(self._flat_update_size, self.obs_dim, device=self.device)
+                torch.empty(
+                    self._flat_update_size,
+                    self._update_obs_width,
+                    device=self.device,
+                    dtype=self._update_obs_dtype,
+                )
                 if self.shuffle_minibatches
                 else None
             )
@@ -1042,11 +1402,6 @@ class PPOAgent:
                 if self.shuffle_minibatches
                 else None
             )
-            self._epoch_shuffled_next_obs = (
-                torch.empty(self._flat_update_size, self.obs_dim, device=self.device)
-                if self.shuffle_minibatches and self._use_transition_aux_regularization
-                else None
-            )
             self._epoch_shuffled_dones = (
                 torch.empty(self._flat_update_size, 1, device=self.device)
                 if self.shuffle_minibatches and self._use_transition_aux_regularization
@@ -1078,6 +1433,11 @@ class PPOAgent:
                 else None
             )
             self._shuffle_graph: torch.cuda.CUDAGraph | None = None
+            self._shuffle_torch_stream = (
+                torch.cuda.Stream(device=self.device)
+                if self._use_shuffle_graph
+                else None
+            )
             self._shuffle_generator = (
                 torch.Generator(device=self.device) if self._use_shuffle_graph else None
             )
@@ -1099,16 +1459,36 @@ class PPOAgent:
                 if self._use_update_graph and self._update_torch_stream is not None
                 else None
             )
+            self._update_scaled_obs_all = (
+                torch.zeros(
+                    self._flat_update_size + self.num_envs,
+                    self._update_obs_width,
+                    device=self.device,
+                    dtype=self._update_obs_dtype,
+                )
+                if self._use_update_graph and self._unified_transition_obs_scaling
+                else None
+            )
             self._update_scaled_obs = (
-                torch.empty(
-                    self.rollouts * self.num_envs, self.obs_dim, device=self.device
+                self._update_scaled_obs_all[: self._flat_update_size]
+                if self._update_scaled_obs_all is not None
+                else torch.zeros(
+                    self._flat_update_size,
+                    self._update_obs_width,
+                    device=self.device,
+                    dtype=self._update_obs_dtype,
                 )
                 if self._use_update_graph
                 else None
             )
             self._update_scaled_next_obs = (
-                torch.empty(
-                    self.rollouts * self.num_envs, self.obs_dim, device=self.device
+                self._update_scaled_obs_all[self.num_envs :]
+                if self._update_scaled_obs_all is not None
+                else torch.zeros(
+                    self._flat_update_size,
+                    self.obs_dim,
+                    device=self.device,
+                    dtype=self._update_obs_dtype,
                 )
                 if self._use_update_graph and self._use_transition_aux_regularization
                 else None
@@ -1125,6 +1505,11 @@ class PPOAgent:
             update_summary_key_count = len(self._update_summary_keys())
             self._update_summary = torch.empty(
                 update_summary_key_count, device=self.device, dtype=torch.float32
+            )
+            self._update_summary_done_event = (
+                torch.cuda.Event()
+                if self.device.type == "cuda" and self._use_update_graph
+                else None
             )
             self._update_summary_host = torch.empty(
                 update_summary_key_count,
@@ -1174,12 +1559,9 @@ class PPOAgent:
         if self._compile_enabled:
             with init_profiler.phase("warmup_compiled_act_into"):
                 self._warmup_compiled_act_into_signatures()
-        if self._compile_enabled and self._compile_full_update:
-            with init_profiler.phase("compile_update_obs_scalers"):
-                self._warmup_compiled_obs_scalers(warmup_update=self._use_update_graph)
-        if self._compile_enabled and self._compile_full_update:
-            with init_profiler.phase("compile_update_prepare_views"):
-                self._warmup_compiled_prepare_update_views()
+        if self._compile_full_update:
+            # Warm scaling, preparation, evaluation and backward using the
+            # grad context and buffers of the actual update.
             with init_profiler.phase("compile_update_minibatch_warmup"):
                 self._warmup_compiled_update_minibatch(max_minibatches=1)
             self._compiled_update_capture_prewarmed = True
@@ -1205,6 +1587,10 @@ class PPOAgent:
     ) -> None:
         self.optimizer = None
         self.buffer = None
+        self._rollout_lbs_force_cache = None
+        self._minibatch_lbs_force_cache = None
+        self._shuffled_lbs_force_cache = None
+        self._rollout_lbs_force_cache_available = False
         self.reward_preprocessor = None
         self._update_wp_device = None
         self._optimizer_lr_wp = []
@@ -1228,6 +1614,11 @@ class PPOAgent:
         self._compiled_update_wrappers_ready = False
         self._cuda_libraries_graph_capture_ready = False
         self._act_into_fn = self.network.act_into
+        self._critic_values_into_fn = (
+            self.network.critic_values_into
+            if getattr(self.network, "supports_critic_only_bootstrap", False)
+            else None
+        )
         self._uses_pre_squash_action_replay = bool(
             getattr(self.network, "squash_actions", False)
         )
@@ -1236,7 +1627,7 @@ class PPOAgent:
         value_preprocessor_kwargs = value_preprocessor_kwargs or {}
         self.obs_scaler = self._build_preprocessor(
             state_preprocessor,
-            self.obs_dim,
+            self.obs_main_dim,
             self._observation_preprocessor_kwargs(
                 state_preprocessor, state_preprocessor_kwargs
             ),
@@ -1353,6 +1744,7 @@ class PPOAgent:
             capturable=self._use_update_graph
             or (self.loss_scaler is not None and self.device.type == "cuda"),
             device=self.device,
+            compile_mode=self._compile_mode,
         )
 
     def _observation_preprocessor_kwargs(
@@ -1477,12 +1869,12 @@ class PPOAgent:
     def _obs_scale_into(
         self, obs: torch.Tensor, out: torch.Tensor, *, train: bool
     ) -> None:
-        self.obs_scaler(obs, train=train, out=out)
-        return
-        out.copy_(obs)
-        self.obs_scaler(
-            obs[..., : self.obs_dim], train=train, out=out[..., : self.obs_dim]
-        )
+        main_dim = self.obs_main_dim
+        if main_dim == self.obs_dim:
+            self.obs_scaler(obs, train=train, out=out)
+            return
+        out[..., main_dim:].copy_(obs[..., main_dim:])
+        self.obs_scaler(obs[..., :main_dim], train=train, out=out[..., :main_dim])
 
     @torch.no_grad()
     def _obs_scale_eval_into(self, obs: torch.Tensor, out: torch.Tensor) -> None:
@@ -1491,14 +1883,12 @@ class PPOAgent:
     @torch.no_grad()
     def _obs_scale_update_into(self, obs: torch.Tensor, out: torch.Tensor) -> None:
         self._obs_scale_into(obs, out, train=False)
-        stats_obs = obs
-        self.obs_scaler.observe_rollout_batch(stats_obs)
+        self.obs_scaler.observe_rollout_batch(obs[..., : self.obs_main_dim])
 
     @torch.no_grad()
     def update_observation_normalization(self, obs: torch.Tensor) -> bool:
         """Advance observation moments at the normalizer's declared cadence."""
-        stats_obs = obs
-        return self.obs_scaler.observe_rollout_step(stats_obs)
+        return self.obs_scaler.observe_rollout_step(obs[..., : self.obs_main_dim])
 
     @torch.no_grad()
     def _scaled_eval_obs(self, obs: torch.Tensor) -> torch.Tensor:
@@ -1531,7 +1921,9 @@ class PPOAgent:
         try:
             if warmup_update:
                 flat_obs = self.buffer.obs[: self.rollouts].reshape(-1, self.obs_dim)
-                self._obs_scale_update_into_fn(flat_obs, self._update_scaled_obs)
+                self._obs_scale_update_into_fn(
+                    flat_obs, self._update_scaled_obs[..., : self.obs_dim]
+                )
                 self._restore_warmup_components(components)
             self._synchronize_warmup_work()
         except Exception as error:
@@ -1635,6 +2027,104 @@ class PPOAgent:
         self.buffer.returns.copy_(self._raw_update_returns)
         self.buffer.returns.sub_(new_mean).div_(new_scale)
 
+    def _allocate_muscle_dynamics_lbs_force_cache(self) -> None:
+        self._rollout_lbs_force_cache: LbsForceCache | None = None
+        self._minibatch_lbs_force_cache: LbsForceCache | None = None
+        self._shuffled_lbs_force_cache: LbsForceCache | None = None
+        self._rollout_lbs_force_cache_available = False
+        supports_cache = getattr(
+            self.network, "supports_muscle_dynamics_lbs_force_cache", None
+        )
+        if not callable(supports_cache) or not supports_cache(self.device):
+            return
+        muscles = self.network.muscle_dynamics_layer.muscle_count
+        unit = torch.empty(
+            self._flat_update_size, muscles, device=self.device, dtype=torch.float32
+        )
+        self._rollout_lbs_force_cache = unit, torch.empty_like(unit)
+        if self.shuffle_mode == "per_update":
+            self._shuffled_lbs_force_cache = (
+                torch.empty_like(unit),
+                torch.empty_like(unit),
+            )
+        elif self.shuffle_mode == "per_epoch":
+            batch_unit = torch.empty(
+                self._update_batch_size,
+                muscles,
+                device=self.device,
+                dtype=torch.float32,
+            )
+            self._minibatch_lbs_force_cache = batch_unit, torch.empty_like(batch_unit)
+
+    def mark_muscle_dynamics_lbs_rollout_force_cache_stale(self) -> None:
+        self._rollout_lbs_force_cache_available = False
+
+    def mark_muscle_dynamics_lbs_rollout_force_cache_available(self) -> None:
+        self._rollout_lbs_force_cache_available = (
+            self._rollout_lbs_force_cache is not None
+        )
+
+    def _write_muscle_dynamics_lbs_rollout_force_cache_for_step(
+        self, step: int, scaled_obs: torch.Tensor
+    ) -> LbsForceCache | None:
+        cache = self._rollout_lbs_force_cache
+        if cache is None:
+            return None
+        self.mark_muscle_dynamics_lbs_rollout_force_cache_stale()
+        unit, passive = (
+            _muscle_dynamics_lbs_rollout_force_cache_step_view(
+                force, rollouts=self.rollouts, num_envs=self.num_envs, step=step
+            )
+            for force in cache
+        )
+        return self.network.precompute_muscle_dynamics_lbs_force_cache_into(
+            scaled_obs, unit, passive
+        )
+
+    @torch.no_grad()
+    def _prime_muscle_dynamics_lbs_rollout_force_cache_from_buffer(self) -> None:
+        cache = self._rollout_lbs_force_cache
+        if cache is None or self._rollout_lbs_force_cache_available:
+            return
+        # Both scaling paths copy the raw geometry suffix in float32. Only
+        # the policy-feature prefix is normalized.
+        flat_obs = self.buffer.obs[: self.rollouts].reshape(-1, self.obs_dim)
+        self.network.precompute_muscle_dynamics_lbs_force_cache_into(flat_obs, *cache)
+
+    @torch.no_grad()
+    def _shuffle_muscle_dynamics_lbs_force_cache(self) -> None:
+        if self._shuffled_lbs_force_cache is None:
+            return
+        assert self._rollout_lbs_force_cache is not None
+        permutation = self._permutation_for_epoch(0)
+        assert permutation is not None
+        gather_muscle_dynamics_lbs_minibatch_force_cache(
+            *self._rollout_lbs_force_cache,
+            permutation,
+            slice(None),
+            *self._shuffled_lbs_force_cache,
+        )
+
+    @torch.no_grad()
+    def _select_muscle_dynamics_lbs_minibatch_force_cache(
+        self, permutation: torch.Tensor | None, batch_slice: slice
+    ) -> LbsForceCache | None:
+        cache = self._rollout_lbs_force_cache
+        if cache is None:
+            return None
+        if self._shuffled_lbs_force_cache is not None:
+            unit, passive = self._shuffled_lbs_force_cache
+            return unit[batch_slice], passive[batch_slice]
+        out_unit, out_passive = self._minibatch_lbs_force_cache or (None, None)
+        return select_muscle_dynamics_lbs_minibatch_force_cache(
+            *cache,
+            shuffle_mode=self.shuffle_mode,
+            permutation=permutation,
+            batch_slice=batch_slice,
+            out_unit_force=out_unit,
+            out_passive_force=out_passive,
+        )
+
     @torch.no_grad()
     def act_into(self, step: int) -> None:
         """Read obs from buffer[step], write actions/log_probs/values into buffer[step] in-place.
@@ -1664,7 +2154,11 @@ class PPOAgent:
         eps: torch.Tensor | None = None,
     ) -> None:
         buf = self.buffer
-        self._obs_scale_eval_into_fn(buf.obs[step], self._policy_scaled_obs)
+        scale_obs = (
+            getattr(self, "_rollout_obs_scale_eval_into_fn", None)
+            or self._obs_scale_eval_into_fn
+        )
+        scale_obs(buf.obs[step], self._policy_scaled_obs)
         if buf.policy_obs is not None:
             buf.policy_obs[step].copy_(self._policy_scaled_obs)
         policy_eps = eps if eps is not None else self._fill_policy_noise_()
@@ -1676,6 +2170,21 @@ class PPOAgent:
             values=buf.values[step],
             eps=policy_eps,
         )
+        critic_stream = getattr(self, "_act_critic_stream", None)
+        if critic_stream is not None and self._act_into_fn is self._default_act_into_fn:
+            main_stream = torch.cuda.current_stream(self.device)
+            critic_stream.wait_stream(main_stream)
+            try:
+                with torch.cuda.stream(critic_stream):
+                    self._critic_values_into_fn(
+                        self._policy_scaled_obs, buf.values[step]
+                    )
+                    self._inverse_scale_values_(buf.values[step])
+                obs, actions, log_probs, _, noise = args
+                self._actor_act_into_fn(obs, actions, log_probs, noise, **kwargs)
+            finally:
+                main_stream.wait_stream(critic_stream)
+            return
         self._act_into_fn(*args, **kwargs)
         self._inverse_scale_values_(buf.values[step])
 
@@ -1715,7 +2224,45 @@ class PPOAgent:
             "out_policy_log_std": policy_log_std,
             **replay_kwargs,
         }
+        kwargs.update(self.musubi_replay_output_kwargs())
+        lbs_force_cache = self._write_muscle_dynamics_lbs_rollout_force_cache_for_step(
+            step, scaled_obs
+        )
+        if lbs_force_cache is not None:
+            kwargs["lbs_force_cache"] = lbs_force_cache
         return (scaled_obs, actions, log_probs, values, eps), kwargs
+
+    def musubi_replay_output_kwargs(self) -> dict[str, torch.Tensor]:
+        activation = getattr(self, "_musubi_replay_activation", None)
+        if activation is None:
+            return {}
+        return {
+            "out_muscle_replay_activation": activation,
+            "out_muscle_replay_delta": self._musubi_replay_delta,
+        }
+
+    def get_musubi_substep_replay_payload(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        activation = getattr(self, "_musubi_replay_activation", None)
+        if activation is None:
+            return None
+        return activation, self._musubi_replay_delta
+
+    @torch.no_grad()
+    def musubi_substep_replay_from_actions(
+        self, obs: torch.Tensor, actions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        activation = getattr(self, "_musubi_replay_activation", None)
+        if activation is None:
+            return None
+        replay_activation = actions.new_empty((actions.shape[0], activation.shape[1]))
+        delta = torch.empty_like(actions)
+        with network_matmul_precision():
+            self.network.musubi_substep_replay_from_scaled_obs(
+                self._scaled_eval_obs(obs), actions, replay_activation, delta
+            )
+        return replay_activation, delta
 
     @torch.no_grad()
     def _bootstrap_values_fast(
@@ -1727,15 +2274,25 @@ class PPOAgent:
     def _bootstrap_values_fast_unscoped(
         self, obs: torch.Tensor, out_values: torch.Tensor
     ) -> None:
-        self._obs_scale_eval_into_fn(obs, self._policy_scaled_obs)
-        self._act_into_fn(
-            self._policy_scaled_obs,
-            self._bootstrap_actions,
-            self._bootstrap_log_probs,
-            out_values,
-            self._bootstrap_eps,
-            policy_aux=self._bootstrap_policy_aux,
+        scale_obs = (
+            getattr(self, "_rollout_obs_scale_eval_into_fn", None)
+            or self._obs_scale_eval_into_fn
         )
+        scale_obs(obs, self._policy_scaled_obs)
+        self._bootstrap_scaled_values_into(out_values)
+
+    def _bootstrap_scaled_values_into(self, out_values: torch.Tensor) -> None:
+        if getattr(self, "_critic_values_into_fn", None) is not None:
+            self._critic_values_into_fn(self._policy_scaled_obs, out_values)
+        else:
+            self._act_into_fn(
+                self._policy_scaled_obs,
+                self._bootstrap_actions,
+                self._bootstrap_log_probs,
+                out_values,
+                self._bootstrap_eps,
+                policy_aux=self._bootstrap_policy_aux,
+            )
         self._inverse_scale_values_(out_values)
 
     @torch.no_grad()
@@ -1765,6 +2322,10 @@ class PPOAgent:
             return
         scaled_obs = torch.empty_like(obs, dtype=torch.float32, device=self.device)
         self._obs_scale_eval_into(obs, scaled_obs)
+        if getattr(self, "_critic_values_into_fn", None) is not None:
+            self._critic_values_into_fn(scaled_obs, out_values)
+            self._inverse_scale_values_(out_values)
+            return
         batch_size = int(scaled_obs.shape[0])
         bootstrap_actions = torch.empty(batch_size, self.act_dim, device=self.device)
         bootstrap_log_probs = torch.empty(batch_size, 1, device=self.device)
@@ -2005,8 +2566,9 @@ class PPOAgent:
         )
         self._write_extra_update_summary_from_metrics(mean_metrics)
 
-    def _read_update_summary(self) -> dict[str, float]:
-        self._update_summary_host.copy_(self._update_summary, non_blocking=False)
+    def _read_update_summary(self, *, already_copied: bool = False) -> dict[str, float]:
+        if not already_copied:
+            self._update_summary_host.copy_(self._update_summary, non_blocking=False)
         summary_values = self._update_summary_host.tolist()
         summary = {
             key: float(value)
@@ -2070,6 +2632,12 @@ class PPOAgent:
             with update_stream_ctx:
                 if warmup_act_into:
                     self._warmup_compiled_act_into_signatures(force=True)
+
+                if self._compile_full_update:
+                    # Full-update evaluation specializes in the actual minibatch.
+                    if warmup_act_into:
+                        self._synchronize_warmup_work()
+                    return
 
                 warmup_batch = self._update_batch_size
                 warmup_eval_obs = torch.zeros(
@@ -2314,10 +2882,13 @@ class PPOAgent:
         out_raw_log_std_bound_stats: torch.Tensor | None = None,
         *,
         batch_policy_aux: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
         out_policy_mean: torch.Tensor | None = None,
         out_policy_log_std: torch.Tensor | None = None,
     ) -> None:
-        replay_kwargs = {}
+        replay_kwargs = (
+            {"lbs_force_cache": lbs_force_cache} if lbs_force_cache is not None else {}
+        )
         if self._uses_pre_squash_action_replay:
             replay_kwargs["pre_squash_actions"] = batch_actions
             batch_actions = batch_actions.tanh()
@@ -2527,7 +3098,6 @@ class PPOAgent:
             "_bootstrap_policy_aux",
             "_epoch_shuffled_policy_aux",
             "_update_scaled_next_obs",
-            "_epoch_shuffled_next_obs",
             "_epoch_shuffled_dones",
         ):
             remember(name, getattr(self, name, None))
@@ -2636,6 +3206,7 @@ class PPOAgent:
                 else nullcontext()
             )
             with wp_context, torch_context:
+                self._prime_muscle_dynamics_lbs_rollout_force_cache_from_buffer()
                 if self._detailed_nvtx:
                     self._run_detailed_update_prepare()
                     for epoch in range(self.learning_epochs):
@@ -2768,8 +3339,7 @@ class PPOAgent:
             return True
         return False
 
-    @staticmethod
-    def _initialize_muon_optimizer_state(optimizer: CapturableMuon) -> None:
+    def _initialize_muon_optimizer_state(self, optimizer: CapturableMuon) -> None:
         for group in optimizer.param_groups:
             for param in group["params"]:
                 state = optimizer.state[param]
@@ -2777,7 +3347,8 @@ class PPOAgent:
                 state["momentum_buffer"] = torch.zeros_like(
                     param, memory_format=torch.preserve_format
                 )
-        optimizer.warmup_ns_kernels()
+        if not getattr(self, "_compile_full_update", False):
+            optimizer.warmup_ns_kernels()
 
     @staticmethod
     def _initialize_adam_optimizer_state(
@@ -2918,7 +3489,7 @@ class PPOAgent:
         self.optimizer.zero_grad(set_to_none=True)
         self._invalidate_update_graphs()
 
-    def _clip_grad_norm_inplace(self) -> float | None:
+    def _clip_grad_norm_inplace(self) -> torch.Tensor | None:
         if self.grad_norm_clip <= 0:
             return None
         if self.separate_grad_norm_clip:
@@ -2930,8 +3501,7 @@ class PPOAgent:
             group_norm = self._clip_parameter_group_grad_norm_inplace(parameters)
             if group_norm is not None:
                 total_norms.append(group_norm)
-        return None
-        return float(torch.stack(total_norms).max().detach().item())
+        return torch.stack(total_norms).amax() if total_norms else None
 
     def _clip_parameter_group_grad_norm_inplace(
         self, parameters: tuple[nn.Parameter, ...]
@@ -2941,6 +3511,12 @@ class PPOAgent:
         ]
         if not grads:
             return None
+        if self.device.type == "cuda" and len(grads) >= 20:
+            norms = torch.stack(torch._foreach_norm(grads, ord=2.0))
+            total_norm = torch.linalg.vector_norm(norms)
+            clip_coef = torch.clamp(self.grad_norm_clip / (total_norm + 1e-06), max=1.0)
+            torch._foreach_mul_(grads, clip_coef)
+            return total_norm
         total_norm_sq = torch.zeros((), device=self.device)
         for grad in grads:
             total_norm_sq = total_norm_sq + torch.sum(grad * grad)
@@ -2959,6 +3535,7 @@ class PPOAgent:
         new_policy_log_std: torch.Tensor | None,
         raw_log_std_bound_stats: torch.Tensor,
         eval_raw_log_std_bound_stats: torch.Tensor | None,
+        lbs_force_cache: LbsForceCache | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -2972,7 +3549,11 @@ class PPOAgent:
         """One minibatch's policy evaluation, shared by the PPO step and the
         old-policy recomputation so both see the same kernels and precision."""
         if self._compiled_update_uses_return_path:
-            replay_kwargs = {}
+            replay_kwargs = (
+                {"lbs_force_cache": lbs_force_cache}
+                if lbs_force_cache is not None
+                else {}
+            )
             if self._uses_pre_squash_action_replay:
                 replay_kwargs["pre_squash_actions"] = batch_actions
                 batch_actions = batch_actions.tanh()
@@ -3058,6 +3639,7 @@ class PPOAgent:
                 std_actual_max,
                 eval_raw_log_std_bound_stats,
                 batch_policy_aux=batch_policy_aux,
+                lbs_force_cache=lbs_force_cache,
                 out_policy_mean=new_policy_mean,
                 out_policy_log_std=new_policy_log_std,
             )
@@ -3080,8 +3662,34 @@ class PPOAgent:
         out_log_probs: torch.Tensor,
         out_policy_mean: torch.Tensor | None,
         out_policy_log_std: torch.Tensor | None,
+        lbs_force_cache: LbsForceCache | None = None,
     ) -> None:
         """Write the pre-update policy's log-probabilities of one minibatch."""
+        if getattr(self, "_evaluate_old_policy_log_probs_fn", None) is not None:
+            actions = (
+                batch_actions.tanh()
+                if self._uses_pre_squash_action_replay
+                else batch_actions
+            )
+            kwargs = (
+                {"pre_squash_actions": batch_actions}
+                if self._uses_pre_squash_action_replay
+                else {}
+            )
+            if lbs_force_cache is not None:
+                kwargs["lbs_force_cache"] = lbs_force_cache
+            if batch_policy_aux is not None:
+                kwargs["policy_aux"] = batch_policy_aux
+            with self._update_autocast_ctx():
+                log_probs = self._evaluate_old_policy_log_probs_fn(
+                    batch_obs,
+                    actions,
+                    out_policy_mean=out_policy_mean,
+                    out_policy_log_std=out_policy_log_std,
+                    **kwargs,
+                )
+            out_log_probs.copy_(log_probs.float())
+            return
         raw_log_std_bound_stats = self._update_eval_raw_log_std_bound_stats
         assert raw_log_std_bound_stats is not None
         with self._update_autocast_ctx():
@@ -3095,6 +3703,7 @@ class PPOAgent:
                 raw_log_std_bound_stats
                 if bool(getattr(self.network, "_uses_state_dependent_sigma", False))
                 else None,
+                lbs_force_cache,
             )
         out_log_probs.copy_(new_log_probs.float())
         if out_policy_mean is not None:
@@ -3142,6 +3751,9 @@ class PPOAgent:
         )
         for batch_slice in self.buffer.get_batches(self.mini_batches):
             self._detach_update_eval_buffers()
+            lbs_force_cache = self._select_muscle_dynamics_lbs_minibatch_force_cache(
+                permutation, batch_slice
+            )
             self._evaluate_old_policy_minibatch_fn(
                 epoch_obs[batch_slice],
                 epoch_actions[batch_slice],
@@ -3153,6 +3765,7 @@ class PPOAgent:
                 epoch_policy_log_std[batch_slice]
                 if epoch_policy_log_std is not None
                 else None,
+                lbs_force_cache=lbs_force_cache,
             )
         if permutation is None:
             return
@@ -3162,7 +3775,38 @@ class PPOAgent:
         if flat_policy_log_std is not None and epoch_policy_log_std is not None:
             flat_policy_log_std.index_put_((permutation,), epoch_policy_log_std)
 
-    def _run_update_minibatch(
+    def _run_update_minibatch(self, *args: Any, **kwargs: Any) -> None:
+        self._run_update_minibatch_body(*args, **kwargs)
+        with self._nvtx_range("ppo_minibatch_optimizer_step"):
+            if self.loss_scaler is None:
+                self.optimizer.step()
+            else:
+                self.loss_scaler.step(self.optimizer)
+
+    def _run_update_minibatch_parallel_muon(self, *args: Any, **kwargs: Any) -> None:
+        self._run_update_minibatch_body_fn(*args, **kwargs)
+        with self._nvtx_range("ppo_minibatch_optimizer_step"):
+            if self.loss_scaler is not None:
+                self.loss_scaler.step_parallel_muon(
+                    self.optimizer,
+                    side_streams=self._parallel_optimizer_streams,
+                    compile_mode=self._compile_mode,
+                )
+            else:
+                optimizer_step_parallel_muon_if_finite(
+                    self.optimizer,
+                    self._parallel_update_found_inf,
+                    fused=None,
+                    side_streams=self._parallel_optimizer_streams,
+                    adamw_step_fn=self._parallel_adamw_step_fn,
+                    compile_mode=self._compile_mode,
+                )
+
+    @torch.no_grad()
+    def _run_parallel_adamw_step(self, found_inf: torch.Tensor) -> None:
+        optimizer_step_if_finite(self.optimizer.adamw_optimizer, found_inf, fused=None)
+
+    def _run_update_minibatch_body(
         self,
         batch_obs: torch.Tensor,
         batch_actions: torch.Tensor,
@@ -3179,6 +3823,8 @@ class PPOAgent:
         out_policy_mean: torch.Tensor | None = None,
         out_policy_log_std: torch.Tensor | None = None,
         out_raw_log_std_bound_stats: torch.Tensor | None = None,
+        batch_next_obs_indices: torch.Tensor | None = None,
+        lbs_force_cache: LbsForceCache | None = None,
     ) -> None:
         batch_size = batch_obs.shape[0]
         if batch_size != self._update_batch_size:
@@ -3195,8 +3841,20 @@ class PPOAgent:
             if bool(getattr(self.network, "_uses_state_dependent_sigma", False))
             else None
         )
-        with self._nvtx_range("ppo_minibatch_evaluate"):
+        transition_eval = getattr(
+            self.network, "evaluate_with_aux_and_transition_losses_and_std_stats", None
+        )
+        fused_transition_eval = self._use_transition_aux_regularization and callable(
+            transition_eval
+        )
+        if fused_transition_eval:
+            assert batch_next_obs is not None and batch_dones is not None
             with self._update_autocast_ctx():
+                actions = (
+                    batch_actions.tanh()
+                    if self._uses_pre_squash_action_replay
+                    else batch_actions
+                )
                 (
                     new_log_probs,
                     predicted_values,
@@ -3205,15 +3863,44 @@ class PPOAgent:
                     std_actual_mean,
                     std_actual_min,
                     std_actual_max,
-                ) = self._evaluate_update_policy(
+                    transition_aux_loss,
+                ) = transition_eval(
                     batch_obs,
-                    batch_actions,
-                    batch_policy_aux,
-                    new_policy_mean,
-                    new_policy_log_std,
-                    raw_log_std_bound_stats,
-                    eval_raw_log_std_bound_stats,
+                    actions,
+                    batch_next_obs,
+                    batch_dones,
+                    next_obs_indices=batch_next_obs_indices,
+                    policy_aux=batch_policy_aux,
+                    out_policy_mean=new_policy_mean,
+                    out_policy_log_std=new_policy_log_std,
+                    out_raw_log_std_bound_stats=eval_raw_log_std_bound_stats,
+                    **(
+                        {"pre_squash_actions": batch_actions}
+                        if self._uses_pre_squash_action_replay
+                        else {}
+                    ),
                 )
+        else:
+            with self._nvtx_range("ppo_minibatch_evaluate"):
+                with self._update_autocast_ctx():
+                    (
+                        new_log_probs,
+                        predicted_values,
+                        entropy,
+                        policy_aux_loss,
+                        std_actual_mean,
+                        std_actual_min,
+                        std_actual_max,
+                    ) = self._evaluate_update_policy(
+                        batch_obs,
+                        batch_actions,
+                        batch_policy_aux,
+                        new_policy_mean,
+                        new_policy_log_std,
+                        raw_log_std_bound_stats,
+                        eval_raw_log_std_bound_stats,
+                        lbs_force_cache,
+                    )
         new_log_probs = new_log_probs.float()
         predicted_values = predicted_values.float()
         entropy = entropy.float()
@@ -3226,13 +3913,16 @@ class PPOAgent:
         if self._use_transition_aux_regularization:
             assert batch_next_obs is not None
             assert batch_dones is not None
-            with self._nvtx_range("ppo_transition_aux_regularization"):
-                with self._update_autocast_ctx():
-                    transition_aux_loss = (
-                        self.network.transition_aux_regularization_loss(
-                            batch_obs, batch_next_obs, batch_dones
+            if batch_next_obs_indices is not None and not fused_transition_eval:
+                batch_next_obs = batch_next_obs.index_select(0, batch_next_obs_indices)
+            if not fused_transition_eval:
+                with self._nvtx_range("ppo_transition_aux_regularization"):
+                    with self._update_autocast_ctx():
+                        transition_aux_loss = (
+                            self.network.transition_aux_regularization_loss(
+                                batch_obs, batch_next_obs, batch_dones
+                            )
                         )
-                    )
             policy_aux_loss = policy_aux_loss + transition_aux_loss.float()
         else:
             transition_aux_loss = self.network.zero_scalar()
@@ -3302,12 +3992,30 @@ class PPOAgent:
             else:
                 self.loss_scaler.scale_loss(total_loss).backward()
                 self.loss_scaler.unscale_(self.optimizer)
-            self._clip_grad_norm_inplace()
-        with self._nvtx_range("ppo_minibatch_optimizer_step"):
-            if self.loss_scaler is None:
-                self.optimizer.step()
+            if getattr(self, "_parallel_update_found_inf", None) is not None:
+                grads = [
+                    param.grad
+                    for param in self.network.parameters()
+                    if param.grad is not None
+                ]
+                bad = ~torch.isfinite(total_loss.detach())
+                if grads:
+                    bad = (
+                        bad
+                        | (
+                            ~torch.isfinite(
+                                torch.stack(
+                                    torch._foreach_norm(grads, ord=float("inf"))
+                                )
+                            )
+                        ).any()
+                    )
+                norm = self._clip_grad_norm_inplace()
+                if norm is not None:
+                    bad = bad | ~torch.isfinite(norm)
+                self._parallel_update_found_inf.copy_(bad)
             else:
-                self.loss_scaler.step(self.optimizer)
+                self._clip_grad_norm_inplace()
         out_metrics[0].copy_(policy_loss.detach())
         out_metrics[1].copy_(value_loss.detach())
         out_metrics[2].copy_(entropy_loss.detach())
@@ -3347,14 +4055,191 @@ class PPOAgent:
             self._timeout_bootstrap_dropped[step], 0.0
         )
 
+    def _supports_fused_captured_timeout_bootstrap(self) -> bool:
+        """Return True when RolloutRuntime may fuse mask prep into post-step bookkeeping."""
+        return bool(
+            self.device.type == "cuda"
+            and getattr(self, "store_time_limit_bootstrap_values", None)
+            == self._store_time_limit_bootstrap_values
+            and self._timeout_bootstrap_any_flag_wp is not None
+            and self._timeout_bootstrap_mask_step_wp is not None
+            and self._timeout_bootstrap_values_step_wp is not None
+        )
+
+    def _timeout_bootstrap_child_binding_key(
+        self,
+        *,
+        terminal_obs: torch.Tensor,
+        wp_stream: Any,
+    ) -> tuple[Any, ...]:
+        return (
+            stream_handle(wp_stream),
+            int(terminal_obs.data_ptr()),
+            tuple(terminal_obs.shape),
+            tuple(terminal_obs.stride()),
+            terminal_obs.dtype,
+            int(self._timeout_bootstrap_values.data_ptr()),
+            int(self._timeout_bootstrap_mask.data_ptr()),
+            int(self._timeout_bootstrap_dropped.data_ptr()),
+        )
+
+    def invalidate_timeout_bootstrap_graphs(self) -> None:
+        self._timeout_bootstrap_child_graphs = None
+        self._timeout_bootstrap_child_graph_key = None
+        self._timeout_bootstrap_child_graph_pool = None
+
+    @torch.no_grad()
+    def prepare_timeout_bootstrap_graphs(
+        self,
+        terminal_obs: torch.Tensor,
+        *,
+        wp_stream: Any,
+        steps: Sequence[int] | None = None,
+    ) -> bool:
+        """Pre-capture timeout-bootstrap branches in a private Torch graph pool.
+
+        Passing a PyTorch-allocating callable directly to ``wp.capture_if``
+        captures under Warp's internal conditional body capture ID, which
+        PyTorch's ``CUDACachingAllocator`` does not track; temporaries then
+        allocate from and return to global pool ``(0, 0)``, corrupting later
+        live tensors on replay. Pre-capturing each branch with
+        ``capture_warp_graph`` isolates temporaries in a private pool retained
+        for the parent graph's lifetime.
+        """
+        if (
+            self.device.type != "cuda"
+            or not isinstance(terminal_obs, torch.Tensor)
+            or not terminal_obs.is_cuda
+            or self._timeout_bootstrap_any_flag_wp is None
+            or self._timeout_bootstrap_mask_step_wp is None
+            or self._timeout_bootstrap_values_step_wp is None
+            or wp_stream is None
+            or stream_handle(wp_stream) == 0
+            or torch.cuda.is_current_stream_capturing()
+            or not wp.is_conditional_graph_supported()
+        ):
+            return False
+
+        target_steps = (
+            range(self.rollouts) if steps is None else tuple(int(s) for s in steps)
+        )
+        key = self._timeout_bootstrap_child_binding_key(
+            terminal_obs=terminal_obs,
+            wp_stream=wp_stream,
+        )
+        graphs = self._timeout_bootstrap_child_graphs
+        pool = self._timeout_bootstrap_child_graph_pool
+        if self._timeout_bootstrap_child_graph_key != key or graphs is None:
+            graphs = [None] * self.rollouts
+            pool = torch.cuda.graphs.graph_pool_handle()
+            self._timeout_bootstrap_child_graphs = graphs
+            self._timeout_bootstrap_child_graph_key = key
+            self._timeout_bootstrap_child_graph_pool = pool
+        elif all(graphs[step] is not None for step in target_steps):
+            return True
+
+        existing_torch_stream = getattr(wp_stream, "_torch_stream", None)
+        torch_stream = (
+            existing_torch_stream
+            if isinstance(existing_torch_stream, torch.cuda.Stream)
+            and stream_handle(existing_torch_stream) == stream_handle(wp_stream)
+            and str(existing_torch_stream.device) == str(wp_stream.device)
+            else wp.stream_to_torch(wp_stream)
+        )
+        with wp.ScopedStream(wp_stream, sync_enter=False, sync_exit=False):
+            with torch.cuda.stream(torch_stream):
+                for step in target_steps:
+                    if graphs[step] is not None:
+                        continue
+                    with capture_warp_graph(stream=wp_stream, pool=pool) as capture:
+                        self.bootstrap_values_into(
+                            terminal_obs,
+                            out_values=self._timeout_bootstrap_values[step],
+                        )
+                        self._keep_timeout_bootstrap_values(step)
+                    graphs[step] = capture.graph
+                    del capture
+        return True
+
+    def _get_prepared_timeout_bootstrap_graph(
+        self,
+        *,
+        step: int,
+        terminal_obs: torch.Tensor,
+        wp_stream: Any,
+    ) -> Any | None:
+        graphs = self._timeout_bootstrap_child_graphs
+        if (
+            graphs is None
+            or step < 0
+            or step >= len(graphs)
+            or graphs[step] is None
+            or self._timeout_bootstrap_child_graph_key
+            != self._timeout_bootstrap_child_binding_key(
+                terminal_obs=terminal_obs,
+                wp_stream=wp_stream,
+            )
+        ):
+            return None
+        return graphs[step]
+
     @torch.no_grad()
     def _store_time_limit_bootstrap_values(
-        self, step: int, terminal_obs: torch.Tensor, timeout_mask: torch.Tensor
+        self,
+        step: int,
+        terminal_obs: torch.Tensor,
+        timeout_mask: torch.Tensor,
     ) -> bool:
         step = int(step)
+        flat_mask = timeout_mask.reshape(self.num_envs)
+        if (
+            self.device.type == "cuda"
+            and flat_mask.device == self._timeout_bootstrap_mask.device
+            and flat_mask.dtype == torch.float32
+            and flat_mask.is_contiguous()
+            and self._timeout_bootstrap_any_flag_wp is not None
+            and self._timeout_bootstrap_mask_step_wp is not None
+            and self._timeout_bootstrap_values_step_wp is not None
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            wp_stream = warp_stream_from_torch(
+                torch.cuda.current_stream(self._timeout_bootstrap_mask.device)
+            )
+            if (
+                wp_stream.device.captures.get(wp_stream) is not None
+                and wp.is_conditional_graph_supported()
+            ):
+                child_graph = self._get_prepared_timeout_bootstrap_graph(
+                    step=step,
+                    terminal_obs=terminal_obs,
+                    wp_stream=wp_stream,
+                )
+                if child_graph is not None:
+                    wp.launch(
+                        _prepare_timeout_bootstrap_mask_kernel,
+                        dim=256,
+                        inputs=[
+                            wp.from_torch(flat_mask, dtype=wp.float32),
+                            self._timeout_bootstrap_mask_step_wp[step],
+                            self._timeout_bootstrap_values_step_wp[step],
+                            self._timeout_bootstrap_any_flag_wp,
+                            self.num_envs,
+                        ],
+                        block_dim=256,
+                        device=wp_stream.device,
+                        stream=wp_stream,
+                    )
+                    wp.capture_if(
+                        self._timeout_bootstrap_any_flag_wp,
+                        on_true=child_graph,
+                        stream=wp_stream,
+                    )
+                    return True
+
         self._timeout_bootstrap_mask[step].copy_(timeout_mask.reshape(self.num_envs, 1))
         self.bootstrap_values_into(
-            terminal_obs, out_values=self._timeout_bootstrap_values[step]
+            terminal_obs,
+            out_values=self._timeout_bootstrap_values[step],
         )
         self._keep_timeout_bootstrap_values(step)
         return True
@@ -3440,15 +4325,7 @@ class PPOAgent:
         self._obs_scale_eval_into_fn(
             self.buffer.obs[self.rollouts], self._policy_scaled_obs
         )
-        self._act_into_fn(
-            self._policy_scaled_obs,
-            self._bootstrap_actions,
-            self._bootstrap_log_probs,
-            self._update_last_values,
-            self._bootstrap_eps,
-            policy_aux=self._bootstrap_policy_aux,
-        )
-        self._inverse_scale_values_(self._update_last_values)
+        self._bootstrap_scaled_values_into(self._update_last_values)
         return self._prepare_update_views_post_bootstrap_compiled()
 
     @torch.no_grad()
@@ -3526,9 +4403,13 @@ class PPOAgent:
             return flat_policy_obs
         if self._use_update_graph:
             assert self._update_scaled_obs is not None
-            self._obs_scale_update_into_fn(flat_obs, self._update_scaled_obs)
+            self._obs_scale_update_into_fn(
+                flat_obs, self._update_scaled_obs[..., : self.obs_dim]
+            )
             return self._update_scaled_obs
-        scaled_obs = torch.empty_like(flat_obs, dtype=torch.float32, device=self.device)
+        scaled_obs = torch.empty_like(
+            flat_obs, dtype=self._update_obs_dtype, device=self.device
+        )
         self._obs_scale_update_into(flat_obs, scaled_obs)
         return scaled_obs
 
@@ -3542,10 +4423,41 @@ class PPOAgent:
             self._obs_scale_eval_into_fn(flat_next_obs, self._update_scaled_next_obs)
             return self._update_scaled_next_obs
         scaled_next_obs = torch.empty_like(
-            flat_next_obs, dtype=torch.float32, device=self.device
+            flat_next_obs, dtype=self._update_obs_dtype, device=self.device
         )
         self._obs_scale_eval_into(flat_next_obs, scaled_next_obs)
         return scaled_next_obs
+
+    @torch.no_grad()
+    def _obs_scale_transition_into(self, obs: torch.Tensor, out: torch.Tensor) -> None:
+        self._obs_scale_eval_into(obs, out)
+        # Match the normalizer's existing sample count and freeze both endpoints
+        # before advancing the moments with current observations.
+        self.obs_scaler.observe_rollout_batch(
+            obs[: self._flat_update_size, : self.obs_main_dim]
+        )
+
+    def _prepare_scaled_obs_pair_for_update(
+        self,
+        flat_obs: torch.Tensor,
+        flat_next_obs: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if flat_next_obs is not None and self._unified_transition_obs_scaling:
+            all_obs = self.buffer.obs.reshape(-1, self.obs_dim)
+            if self._update_scaled_obs_all is not None:
+                self._obs_scale_transition_into_fn(
+                    all_obs, self._update_scaled_obs_all[..., : self.obs_dim]
+                )
+                return self._update_scaled_obs, self._update_scaled_next_obs
+            scaled_all = torch.empty_like(all_obs, dtype=self._update_obs_dtype)
+            self._obs_scale_transition_into(all_obs, scaled_all)
+            return scaled_all[: self._flat_update_size], scaled_all[self.num_envs :]
+        scaled_next_obs = (
+            self._prepare_scaled_next_obs_for_update(flat_next_obs)
+            if flat_next_obs is not None
+            else None
+        )
+        return self._prepare_scaled_obs_for_update(flat_obs), scaled_next_obs
 
     @torch.no_grad()
     def policy_mean(self, obs: torch.Tensor) -> torch.Tensor:
@@ -3595,20 +4507,27 @@ class PPOAgent:
 
     def _capture_shuffle_graph(self) -> None:
         assert self._shuffle_generator is not None
-        assert self._update_torch_stream is not None
-        self._update_torch_stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(self._update_torch_stream):
+        assert self._shuffle_torch_stream is not None
+        self._shuffle_torch_stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(self._shuffle_torch_stream):
             with torch.cuda.nvtx.range("warmup_shuffle_graph"):
                 for _ in range(3):
                     self._generate_epoch_permutations(generator=self._shuffle_generator)
-        self._update_torch_stream.synchronize()
+        self._shuffle_torch_stream.synchronize()
         shuffle_graph = torch.cuda.CUDAGraph()
         shuffle_graph.register_generator_state(self._shuffle_generator)
         with torch.cuda.nvtx.range("capture_shuffle_graph"):
-            with torch.cuda.graph(shuffle_graph, stream=self._update_torch_stream):
+            with (
+                suspend_gc_for_cuda_graph_capture(),
+                torch.cuda.graph(
+                    shuffle_graph,
+                    stream=self._shuffle_torch_stream,
+                    capture_error_mode="thread_local",
+                ),
+            ):
                 self._generate_epoch_permutations(generator=self._shuffle_generator)
         self._shuffle_graph = shuffle_graph
-        self._update_torch_stream.synchronize()
+        self._shuffle_torch_stream.synchronize()
         _LOGGER.info(
             "Captured minibatch shuffle graph (%s, permutations=%d, dtype=int32).",
             self.shuffle_mode,
@@ -3626,6 +4545,9 @@ class PPOAgent:
         if self._update_torch_stream is not None:
             self._update_torch_stream.synchronize()
         self._invalidate_update_graphs()
+        self.mark_muscle_dynamics_lbs_rollout_force_cache_stale()
+        if self._shuffle_torch_stream is not None:
+            self._shuffle_torch_stream.synchronize()
         self._shuffle_graph = None
         if self._use_shuffle_graph:
             self._capture_shuffle_graph()
@@ -3895,13 +4817,9 @@ class PPOAgent:
         assert flat_dones is not None
         if permutation is None:
             return (scaled_next_obs, flat_dones)
-        assert self._epoch_shuffled_next_obs is not None
         assert self._epoch_shuffled_dones is not None
-        torch.index_select(
-            scaled_next_obs, 0, permutation, out=self._epoch_shuffled_next_obs
-        )
         torch.index_select(flat_dones, 0, permutation, out=self._epoch_shuffled_dones)
-        return (self._epoch_shuffled_next_obs, self._epoch_shuffled_dones)
+        return (scaled_next_obs, self._epoch_shuffled_dones)
 
     @torch.no_grad()
     def _run_detailed_update_prepare(self) -> None:
@@ -3909,14 +4827,9 @@ class PPOAgent:
         self._prepare_update_views()
         assert self._update_scaled_obs is not None
         flat_next_obs, flat_dones = self._flat_transition_aux_views()
-        # Freeze both transition endpoints before current observations advance
-        # the batch normalizer's moments for the next rollout.
-        scaled_next_obs = (
-            self._prepare_scaled_next_obs_for_update(flat_next_obs)
-            if flat_next_obs is not None
-            else None
+        scaled_obs, scaled_next_obs = self._prepare_scaled_obs_pair_for_update(
+            flat_obs, flat_next_obs
         )
-        scaled_obs = self._prepare_scaled_obs_for_update(flat_obs)
         if self.shuffle_mode == "per_update":
             flat_actions, flat_log_probs, flat_values, flat_returns, flat_advantages = (
                 self._flat_update_batch_views()
@@ -3942,6 +4855,7 @@ class PPOAgent:
             self._prepare_epoch_transition_aux_views(
                 scaled_next_obs, flat_dones, self._permutation_for_epoch(0)
             )
+        self._shuffle_muscle_dynamics_lbs_force_cache()
         self._recompute_old_policy(scaled_obs)
 
     @torch.no_grad()
@@ -4001,7 +4915,7 @@ class PPOAgent:
             epoch_policy_aux = self._epoch_shuffled_policy_aux
             epoch_policy_mean = self._epoch_shuffled_policy_mean
             epoch_policy_log_std = self._epoch_shuffled_policy_log_std
-            epoch_next_obs = self._epoch_shuffled_next_obs
+            epoch_next_obs = self._update_scaled_next_obs
             epoch_dones = self._epoch_shuffled_dones
         else:
             (
@@ -4024,6 +4938,18 @@ class PPOAgent:
             )
         graph_idx = epoch * self.mini_batches + batch_idx
         self._detach_update_eval_buffers()
+        permutation = self._permutation_for_epoch(epoch)
+        batch_next_obs = None
+        batch_next_obs_indices = None
+        if epoch_next_obs is not None:
+            if permutation is None:
+                batch_next_obs = epoch_next_obs[batch_slice]
+            else:
+                batch_next_obs = epoch_next_obs
+                batch_next_obs_indices = permutation[batch_slice]
+        lbs_force_cache = self._select_muscle_dynamics_lbs_minibatch_force_cache(
+            permutation, batch_slice
+        )
         self._run_update_minibatch_fn(
             epoch_obs[batch_slice],
             epoch_actions[batch_slice],
@@ -4033,7 +4959,7 @@ class PPOAgent:
             epoch_advantages[batch_slice],
             epoch_policy_aux[batch_slice] if epoch_policy_aux is not None else None,
             self._update_metrics[graph_idx],
-            epoch_next_obs[batch_slice] if epoch_next_obs is not None else None,
+            batch_next_obs,
             epoch_dones[batch_slice] if epoch_dones is not None else None,
             epoch_policy_mean[batch_slice] if epoch_policy_mean is not None else None,
             epoch_policy_log_std[batch_slice]
@@ -4042,6 +4968,8 @@ class PPOAgent:
             self._update_eval_policy_mean,
             self._update_eval_policy_log_std,
             self._update_eval_raw_log_std_bound_stats,
+            batch_next_obs_indices=batch_next_obs_indices,
+            lbs_force_cache=lbs_force_cache,
         )
 
     def _sync_detailed_update_stream(self) -> None:
@@ -4104,6 +5032,8 @@ class PPOAgent:
         assert self._update_scaled_obs is not None
         assert self._update_metrics is not None
         assert self._detailed_update_minibatch_graphs is not None
+        if not launch_after_capture:
+            self._prime_muscle_dynamics_lbs_rollout_force_cache_from_buffer()
         with self._nvtx_range("ppo_refresh_update_rewards"):
             self._refresh_update_rewards(update_stats=launch_after_capture)
         with self._nvtx_range("ppo_sync_update_stream"):
@@ -4236,13 +5166,9 @@ class PPOAgent:
             flat_policy_log_std = self._flat_policy_log_std_view()
             flat_next_obs, flat_dones = self._flat_transition_aux_views()
         with self._nvtx_range("ppo_scale_obs"):
-            # Scale next observations before the current batch commits moments.
-            scaled_next_obs = (
-                self._prepare_scaled_next_obs_for_update(flat_next_obs)
-                if flat_next_obs is not None
-                else None
+            scaled_obs, scaled_next_obs = self._prepare_scaled_obs_pair_for_update(
+                flat_obs, flat_next_obs
             )
-            scaled_obs = self._prepare_scaled_obs_for_update(flat_obs)
         with self._nvtx_range("ppo_prepare_per_update_views"):
             per_update_views = (
                 self._prepare_epoch_batch_views(
@@ -4281,6 +5207,7 @@ class PPOAgent:
                 else (None, None)
             )
         with self._nvtx_range("ppo_recompute_old_policy"):
+            self._shuffle_muscle_dynamics_lbs_force_cache()
             self._recompute_old_policy(scaled_obs)
         for epoch in range(self.learning_epochs):
             epoch_range_name = (
@@ -4352,6 +5279,20 @@ class PPOAgent:
                     )
                     with self._nvtx_range(batch_range_name):
                         self._detach_update_eval_buffers()
+                        permutation = self._permutation_for_epoch(epoch)
+                        batch_next_obs = None
+                        batch_next_obs_indices = None
+                        if epoch_next_obs is not None:
+                            if permutation is None:
+                                batch_next_obs = epoch_next_obs[batch_slice]
+                            else:
+                                batch_next_obs = epoch_next_obs
+                                batch_next_obs_indices = permutation[batch_slice]
+                        lbs_force_cache = (
+                            self._select_muscle_dynamics_lbs_minibatch_force_cache(
+                                permutation, batch_slice
+                            )
+                        )
                         self._run_update_minibatch_fn(
                             epoch_obs[batch_slice],
                             epoch_actions[batch_slice],
@@ -4363,9 +5304,7 @@ class PPOAgent:
                             if epoch_policy_aux is not None
                             else None,
                             self._update_metrics[graph_idx],
-                            epoch_next_obs[batch_slice]
-                            if epoch_next_obs is not None
-                            else None,
+                            batch_next_obs,
                             epoch_dones[batch_slice]
                             if epoch_dones is not None
                             else None,
@@ -4378,6 +5317,8 @@ class PPOAgent:
                             self._update_eval_policy_mean,
                             self._update_eval_policy_log_std,
                             self._update_eval_raw_log_std_bound_stats,
+                            batch_next_obs_indices=batch_next_obs_indices,
+                            lbs_force_cache=lbs_force_cache,
                         )
                         processed_minibatches += 1
                         if max_minibatches is not None and processed_minibatches >= int(
@@ -4437,6 +5378,8 @@ class PPOAgent:
             raise RuntimeError(
                 "PPO update graph capture requires an update metrics buffer."
             )
+        if not launch_after_capture:
+            self._prime_muscle_dynamics_lbs_rollout_force_cache_from_buffer()
         with self._nvtx_range("ppo_refresh_update_rewards"):
             self._refresh_update_rewards(update_stats=launch_after_capture)
         with self._nvtx_range("ppo_sync_update_stream"):
@@ -4468,7 +5411,11 @@ class PPOAgent:
         metrics["update_gpu_time_ns"] = float(self._consume_update_timing_ns())
         return metrics
 
-    def _replay_update_graphs(self) -> dict[str, float]:
+    def _replay_update_graphs(
+        self,
+        *,
+        on_graph_launched: Callable[[], None] | None = None,
+    ) -> dict[str, float]:
         if self._update_graph is None:
             raise RuntimeError("PPO update graph replay requires a captured graph.")
         if self._update_wp_stream is None:
@@ -4483,35 +5430,80 @@ class PPOAgent:
             raise RuntimeError(
                 "PPO update graph replay requires an update metrics buffer."
             )
+
         with self._nvtx_range("ppo_refresh_update_rewards"):
             self._refresh_update_rewards()
-        with self._nvtx_range("ppo_sync_update_stream"):
-            self._sync_update_graph_inputs()
-        with wp.ScopedStream(self._update_wp_stream, sync_enter=False, sync_exit=False):
-            with torch.cuda.stream(self._update_torch_stream):
+
+        # Permutations and metric clearing do not read rollout outputs; overlap
+        # them with any in-flight rollout on a dedicated stream.
+        use_async_shuffle = (
+            self._shuffle_torch_stream is not None
+            and self._epoch_permutations is not None
+            and self._shuffle_graph is not None
+        )
+        if use_async_shuffle:
+            assert self._shuffle_torch_stream is not None
+            # The preceding update joined at summary readback, so the shuffle
+            # stream can proceed even while the shared rollout stream is busy.
+            with torch.cuda.stream(self._shuffle_torch_stream):
                 self._update_metrics.zero_()
                 with self._nvtx_range("ppo_refresh_permutations"):
                     self._refresh_epoch_permutations()
+
+        with self._nvtx_range("ppo_sync_update_stream"):
+            self._sync_update_graph_inputs()
+
+        summary_done_event = (
+            self._update_summary_done_event
+            if not self._detailed_nvtx and on_graph_launched is not None
+            else None
+        )
+        with wp.ScopedStream(self._update_wp_stream, sync_enter=False, sync_exit=False):
+            with torch.cuda.stream(self._update_torch_stream):
+                if use_async_shuffle:
+                    assert self._shuffle_torch_stream is not None
+                    self._update_torch_stream.wait_stream(self._shuffle_torch_stream)
+                else:
+                    self._update_metrics.zero_()
+                    with self._nvtx_range("ppo_refresh_permutations"):
+                        self._refresh_epoch_permutations()
                 self._record_update_timing_start()
                 with torch.cuda.nvtx.range("replay_update_graph"):
                     wp.capture_launch(self._update_graph, stream=self._update_wp_stream)
                     if self._detailed_nvtx:
                         wp.synchronize_stream(self._update_wp_stream)
                 self._record_update_timing_end()
+                if not self._detailed_nvtx:
+                    self._update_summary_host.copy_(
+                        self._update_summary, non_blocking=True
+                    )
+                    if summary_done_event is not None:
+                        summary_done_event.record(self._update_torch_stream)
+
         if not self._detailed_nvtx:
-            wp.synchronize_stream(self._update_wp_stream)
-        metrics = self._read_update_summary()
+            if on_graph_launched is not None and summary_done_event is not None:
+                try:
+                    on_graph_launched()
+                finally:
+                    summary_done_event.synchronize()
+            else:
+                wp.synchronize_stream(self._update_wp_stream)
+        metrics = self._read_update_summary(already_copied=not self._detailed_nvtx)
         metrics["update_gpu_time_ns"] = float(self._consume_update_timing_ns())
         return metrics
 
-    def _update_with_graph(self) -> dict[str, float]:
+    def _update_with_graph(
+        self,
+        *,
+        on_graph_launched: Callable[[], None] | None = None,
+    ) -> dict[str, float]:
         if self._detailed_nvtx:
             if not self._has_detailed_update_graphs():
                 return self._capture_update_graphs()
             return self._replay_update_graphs_detailed()
         if self._update_graph is None:
             return self._capture_update_graphs()
-        return self._replay_update_graphs()
+        return self._replay_update_graphs(on_graph_launched=on_graph_launched)
 
     def prewarm_update_graph(self) -> bool:
         with network_matmul_precision():
@@ -4533,17 +5525,64 @@ class PPOAgent:
     def _compile_update_wrappers_if_needed(self) -> None:
         if not self._compile_full_update or self._compiled_update_wrappers_ready:
             return
-        self._obs_scale_update_into_fn = torch.compile(
-            self._obs_scale_update_into, mode=self._compile_mode, dynamic=False
+        compile_mode = self._compile_mode
+        options = _resolve_minibatch_compile_options(
+            compile_mode,
+            batch_size=self._update_batch_size,
+            device_type=self.device.type,
+            device=self.device,
+            max_hidden_dim=_network_max_linear_width(self.network),
+            elem_bytes=2
+            if self._use_mixed_precision or self.precision in {"bfloat16", "float16"}
+            else 4,
         )
-        self._prepare_update_views_fn = torch.compile(
-            self._prepare_update_views_compiled, mode=self._compile_mode, dynamic=False
+        self._obs_scale_update_into_fn = _compile_bound_method(
+            self._obs_scale_update_into,
+            mode=compile_mode,
         )
-        self._run_update_minibatch_fn = torch.compile(
-            self._run_update_minibatch, mode=self._compile_mode, dynamic=False
+        self._obs_scale_transition_into_fn = _compile_bound_method(
+            self._obs_scale_transition_into,
+            mode=compile_mode,
         )
-        self._evaluate_old_policy_minibatch_fn = torch.compile(
-            self._evaluate_old_policy_minibatch, mode=self._compile_mode, dynamic=False
+        self._prepare_update_views_fn = _compile_bound_method(
+            self._prepare_update_views_compiled,
+            mode=compile_mode,
+        )
+        branches = parallel_muon_branch_count(self.optimizer)
+        if self.device.type == "cuda" and branches >= 2:
+            self._parallel_optimizer_streams = [
+                torch.cuda.Stream(device=self.device) for _ in range(branches - 1)
+            ]
+            if self.loss_scaler is None:
+                self._parallel_update_found_inf = torch.zeros(
+                    (), dtype=torch.float32, device=self.device
+                )
+                adamw = (
+                    self.optimizer.adamw_optimizer
+                    if isinstance(self.optimizer, HybridMuonAdamW)
+                    else None
+                )
+                if adamw is not None and any(
+                    not group.get("fused", False) for group in adamw.param_groups
+                ):
+                    self._parallel_adamw_step_fn = _compile_bound_method(
+                        self._run_parallel_adamw_step, mode=compile_mode
+                    )
+            self._run_update_minibatch_body_fn = _compile_bound_method(
+                self._run_update_minibatch_body,
+                mode=compile_mode,
+                options=options,
+            )
+            self._run_update_minibatch_fn = self._run_update_minibatch_parallel_muon
+        else:
+            self._run_update_minibatch_fn = _compile_bound_method(
+                self._run_update_minibatch,
+                mode=compile_mode,
+                options=options,
+            )
+        self._evaluate_old_policy_minibatch_fn = _compile_bound_method(
+            self._evaluate_old_policy_minibatch,
+            mode=compile_mode,
         )
         self._compiled_update_wrappers_ready = True
 
@@ -4636,17 +5675,42 @@ class PPOAgent:
         self._run_update_epoch_loops()
         return self._read_update_summary()
 
-    def update(self) -> dict[str, float]:
-        with network_matmul_precision():
-            return self._update_unscoped()
+    def update(
+        self,
+        *,
+        on_graph_launched: Callable[[], None] | None = None,
+    ) -> dict[str, float]:
+        if on_graph_launched is None:
+            with network_matmul_precision():
+                return self._update_unscoped()
+        # The callback may enqueue environment work after the learning graph.
+        # Release and then restore the complete network precision context.
+        with ExitStack() as precision:
+            precision.enter_context(network_matmul_precision())
 
-    def _update_unscoped(self) -> dict[str, float]:
+            def launch_in_caller_precision() -> None:
+                precision.close()
+                try:
+                    on_graph_launched()
+                finally:
+                    precision.enter_context(network_matmul_precision())
+
+            return self._update_unscoped(on_graph_launched=launch_in_caller_precision)
+
+    def _update_unscoped(
+        self, *, on_graph_launched: Callable[[], None] | None = None
+    ) -> dict[str, float]:
         self._require_training_runtime("update")
         if self.fail_on_nonfinite_update:
             self._raise_on_nonfinite_update_inputs()
+        self._prime_muscle_dynamics_lbs_rollout_force_cache_from_buffer()
         self._snapshot_analytic_kl_log_std()
         if self._use_update_graph:
-            metrics = self._update_with_graph()
+            metrics = (
+                self._update_with_graph()
+                if on_graph_launched is None
+                else self._update_with_graph(on_graph_launched=on_graph_launched)
+            )
         else:
             metrics = self._update_eager()
         if self.fail_on_nonfinite_update:
@@ -5097,6 +6161,7 @@ class PPOAgent:
                     f"Checkpoint load failed for {path}, and rollback also failed."
                 ) from rollback_exc
             raise
+        self.mark_muscle_dynamics_lbs_rollout_force_cache_stale()
         return restore_metadata
 
     def _synchronize_warmup_work(self, stream: torch.cuda.Stream | None = None) -> None:

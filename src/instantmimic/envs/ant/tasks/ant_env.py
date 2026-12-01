@@ -5,6 +5,7 @@ import mujoco_warp as mjw
 import torch
 import warp as wp
 
+from instantmimic.envs.config_schema import EnvConfigSchema
 from instantmimic.envs.direct_rl_env import DirectRLEnv, StepOutputs
 
 from .ant_constants import (
@@ -28,9 +29,11 @@ from .ant_math import (
     compute_rewards,
     quat_rotate,
 )
+from .observation_config import FAMILY, parse_angular_velocity_scale
 
 
 class AntEnv(DirectRLEnv):
+    env_config_schema = EnvConfigSchema(FAMILY, 2)
     cfg: AntEnvCfg
 
     # Reset writes authoritative simulator state; DirectRLEnv finalizes the
@@ -42,6 +45,8 @@ class AntEnv(DirectRLEnv):
         render_mode: str | None = None,
         **kwargs,
     ) -> None:
+        self.env_config_schema.validate(cfg)
+        self._angular_velocity_scale = parse_angular_velocity_scale(cfg)
         if cfg.action_space != 8 or cfg.observation_space != 36:
             raise ValueError(
                 "Isaac Ant requires action_space=8 and observation_space=36; "
@@ -317,7 +322,7 @@ class AntEnv(DirectRLEnv):
                     self._joint_lower_limits_wp,
                     self._joint_upper_limits_wp,
                     self._actions_wp,
-                    float(self.cfg.angular_velocity_scale),
+                    float(self._angular_velocity_scale),
                     float(self.cfg.dof_vel_scale),
                 ],
                 outputs=[observation_wp],
@@ -345,7 +350,7 @@ class AntEnv(DirectRLEnv):
                 joint_positions_scaled=intermediates[10],
                 joint_velocities=joint_velocities,
                 actions=self.actions,
-                angular_velocity_scale=float(self.cfg.angular_velocity_scale),
+                angular_velocity_scale=float(self._angular_velocity_scale),
                 joint_velocity_scale=float(self.cfg.dof_vel_scale),
             )
         )

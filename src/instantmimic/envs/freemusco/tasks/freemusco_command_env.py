@@ -12,9 +12,14 @@ from instantmimic.envs.command.command_runtime import (
     CommandRuntime,
     CommandState,
 )
+from instantmimic.envs.command.latent_low_level_state import LatentLowLevelState
 from instantmimic.envs.command.render_assets import (
     load_wavefront_vertices_np,
 )
+from instantmimic.envs.config_access import get_value
+from instantmimic.envs.config_schema import EnvConfigSchema
+from instantmimic.envs.control_pipeline import make_direct_control_runtime_spec
+from instantmimic.envs.controls.fast_muscle.observation_schema import option
 from instantmimic.envs.controls.fast_muscle.render_builder import (
     strip_render_actuators,
 )
@@ -23,9 +28,11 @@ from instantmimic.envs.freemusco.tasks.freemusco_imitation_env import (
     FreemuscoImitationEnv,
 )
 from instantmimic.envs.tracking.metrics import get_heading_frame
+from instantmimic.inference.latent_musubi import FrozenLatentActivationAdapter
 from instantmimic.utils.project_paths import resolve_project_path
 
 from .freemusco_command_env_cfg import FreemuscoCommandEnvCfg
+from .imitation_observation_config import COMMAND
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +70,7 @@ def compute_command_dones_kernel(
 
 
 class FreemuscoCommandEnv(FreemuscoImitationEnv):
+    env_config_schema = EnvConfigSchema(COMMAND, 2)
     command_render_state: render_runtime.CommandRenderState
 
     cfg: FreemuscoCommandEnvCfg
@@ -103,6 +111,12 @@ class FreemuscoCommandEnv(FreemuscoImitationEnv):
                 "command_mode must be 'velocity_heading' or 'point_goal', "
                 f"got {self.cfg.command_mode!r}."
             )
+        self._command_policy_mode = self.cfg.command_policy_mode
+        if self._command_policy_mode not in {"direct", "frozen_latent", "end_to_end"}:
+            raise ValueError(
+                f"Unsupported env.command_policy_mode={self._command_policy_mode!r}"
+            )
+        self.latent_low_level_state: LatentLowLevelState | None = None
         self._base_obs_main_dim = int(self._obs_main_dim)
         self._base_obs_suffix_dim = int(self._obs_suffix_dim)
         self._base_observation_space = int(self._obs_buf.shape[-1])
@@ -206,31 +220,101 @@ class FreemuscoCommandEnv(FreemuscoImitationEnv):
 
     def _initialize_command_policy(self) -> None:
         self._command_dim = self._resolved_command_dim()
-        self._obs_main_dim = int(self._deployable_obs_dim + self._command_dim)
-        self.fast_muscle.configure_observation_layout(self._obs_main_dim)
-        total_obs_dim = int(self._obs_main_dim + self._base_obs_suffix_dim)
-        self._obs_buf = torch.zeros(
-            (self.num_envs, total_obs_dim),
-            device=self.device,
-            dtype=torch.float32,
-        )
+        self._obs_main_dim = self._deployable_obs_dim + self._command_dim
+        self._command_base_obs_buf = self._command_zeros(self._base_observation_space)
+        self._command_obs_buf = self._command_zeros(self._command_dim)
+        action_dim = self.cfg.action_space
+        obs_dim = self._obs_main_dim + self._base_obs_suffix_dim
+        if self._command_policy_mode == "frozen_latent":
+            self.latent_low_level_state = self._load_frozen_decoder()
+            action_dim = self.latent_low_level_state.adapter.latent_dim
+            obs_dim = self.latent_low_level_state.policy_observation_dim
+        else:
+            self.fast_muscle.configure_observation_layout(self._obs_main_dim)
+        self._obs_buf = self._command_zeros(obs_dim)
         self.obs_buf = {"policy": self._obs_buf}
-        self._command_obs_buf = torch.zeros(
-            (self.num_envs, self._command_dim),
-            device=self.device,
-            dtype=torch.float32,
-        )
-        self._command_base_obs_buf = torch.zeros(
-            (self.num_envs, self._base_observation_space),
-            device=self.device,
-            dtype=torch.float32,
-        )
         self.finalize_derived_spaces(
-            observation_spec=total_obs_dim,
-            action_spec=self.cfg.action_space,
+            observation_spec=obs_dim,
+            action_spec=action_dim,
             observations=self.obs_buf,
         )
         self.fast_muscle.bind_action_buffer(self.actions)
+
+    def _command_zeros(self, width: int) -> torch.Tensor:
+        return torch.zeros(
+            (self.num_envs, width), device=self.device, dtype=torch.float32
+        )
+
+    def _load_frozen_decoder(self) -> LatentLowLevelState:
+        if not self.cfg.low_level_checkpoint:
+            raise ValueError(
+                "Frozen ostrich command control requires env.low_level_checkpoint."
+            )
+        if (
+            get_value(self.cfg.action, "type") != "activation"
+            or self._base_obs_suffix_dim
+        ):
+            raise ValueError(
+                "Frozen ostrich command control requires action.type=activation and no observation suffix."
+            )
+        adapter = FrozenLatentActivationAdapter.from_checkpoint(
+            checkpoint_path=self.cfg.low_level_checkpoint,
+            device=self.device,
+            muscle_names=self.fast_muscle.get_mechanics_view().muscle_names,
+            runtime_obs_spec=self._base_deployable_obs_spec,
+        )
+        append_prior = (
+            option(self.cfg.observations, COMMAND, "prior_mean", default=True)
+            is not None
+        )
+        latent_dim = adapter.latent_dim
+        return LatentLowLevelState(
+            action_scale=1.0,
+            observation_spec=self._base_deployable_obs_spec,
+            deployable_observation_indices=self._deployable_obs_indices,
+            append_prior_to_policy_observation=append_prior,
+            residual_scale=float(self.cfg.low_level_residual_scale),
+            observation_buffer=self._command_base_obs_buf,
+            environment_action_buffer=self._command_zeros(
+                self.fast_muscle.policy_action_dim
+            ),
+            adapter=adapter,
+            latent_action_buffer=self._command_zeros(latent_dim),
+            prior_latent_buffer=self._command_zeros(latent_dim),
+            total_latent_buffer=self._command_zeros(latent_dim),
+            command_dim=self._command_dim,
+            policy_observation_dim=self._obs_main_dim
+            + (latent_dim if append_prior else 0),
+            command_observation_buffer=self._command_obs_buf,
+        )
+
+    def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        low_level = self.latent_low_level_state
+        if low_level is not None:
+            self._fill_command_base_obs(low_level.observation_buffer)
+            actions = low_level.decode(actions)
+        super()._pre_physics_step(actions)
+
+    def get_control_runtime_spec(self):
+        if self.latent_low_level_state is not None:
+            return make_direct_control_runtime_spec(
+                action_dim=self.latent_low_level_state.adapter.latent_dim,
+                action_mode="command",
+            )
+        return super().get_control_runtime_spec()
+
+    def supports_zero_residual_playback(self) -> bool:
+        return self.latent_low_level_state is not None
+
+    def get_command_reuse_policy_spec(self) -> dict[str, object]:
+        spec = self._base_deployable_obs_spec
+        return {
+            "deployable_obs_indices": spec["policy_obs_indices"],
+            "privileged_obs_indices": spec["privileged_obs_indices"],
+            "producer_obs_main_dim": spec["obs_main_dim"],
+            "command_obs_dim": self._command_dim,
+            "muscle_names": self.fast_muscle.get_mechanics_view().muscle_names,
+        }
 
     def _current_qpos(self) -> torch.Tensor:
         return self.qpos_view
@@ -284,22 +368,33 @@ class FreemuscoCommandEnv(FreemuscoImitationEnv):
         FreemuscoImitationEnv._get_observations(self, out_obs=out_obs)
 
     def _get_observations(self, out_obs: torch.Tensor | None = None) -> dict:
-        return self._get_command_runtime().get_observations(out_obs=out_obs)
+        observations = self._get_command_runtime().get_observations(out_obs=out_obs)
+        low_level = self.latent_low_level_state
+        if low_level is not None and low_level.append_prior_to_policy_observation:
+            observations["policy"][:, self._obs_main_dim :].copy_(
+                low_level.adapter.prior_mean(low_level.observation_buffer)
+            )
+        return observations
 
     def get_deployable_obs_spec(self) -> dict[str, object]:
-        obs_spec = dict(self._base_deployable_obs_spec)
-        command_indices = list(
-            range(
-                int(self._deployable_obs_dim),
-                int(self._deployable_obs_dim + self._command_dim),
-            )
+        """Describe the emitted command observation: deployable state, command, prior.
+
+        Every main column is deployable; the frozen prior mean, when appended,
+        follows the command columns.
+        """
+        low_level = self.latent_low_level_state
+        main_dim = int(
+            self._obs_main_dim
+            if low_level is None
+            else low_level.policy_observation_dim
         )
-        obs_spec["policy_obs_indices"] = (
-            list(range(int(self._deployable_obs_dim))) + command_indices
-        )
-        obs_spec["policy_obs_dim"] = int(self._deployable_obs_dim + self._command_dim)
-        obs_spec["obs_main_dim"] = int(self._obs_main_dim)
-        return obs_spec
+        return {
+            "policy_obs_indices": list(range(main_dim)),
+            "privileged_obs_indices": [],
+            "policy_obs_dim": main_dim,
+            "privileged_obs_dim": 0,
+            "obs_main_dim": main_dim,
+        }
 
     def _get_rewards(self) -> torch.Tensor:
         return self._get_command_runtime().get_rewards()
@@ -333,6 +428,10 @@ class FreemuscoCommandEnv(FreemuscoImitationEnv):
     def _reset_idx(self, reset_mask: torch.Tensor):
         super()._reset_idx(reset_mask)
         self._get_command_runtime().reset_after_base_reset(reset_mask)
+        if self.latent_low_level_state is not None:
+            self.latent_low_level_state.latent_action_buffer.masked_fill_(
+                reset_mask[:, None], 0.0
+            )
 
     def _velocity_command_arrow_enabled(self) -> bool:
         return (

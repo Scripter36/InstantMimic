@@ -7,6 +7,7 @@ schema_version: 1
 seed: -1
 task: "SNU-Imitation-v0"
 env:
+  schema_version: 2
   character_render_mode: collision
   sim:
     mjcf_path: "data/humanoid/mjcf/humanoid_pd.xml"
@@ -38,13 +39,16 @@ env:
     use_reference: true
 
   observations:
-    include_root_target: false
-    joint_pose: 6d
-    future_mode: phc_v6
-    future_frames: 1
-    future_frame_step: 1
-
-    previous_action: null
+    root_target: false
+    joint_state:
+      pose: 6d
+      velocity: qvel
+    future_reference:
+      frames: 1
+      step: 1
+    body_source: all
+    previous_action:
+      source: action
   motion:
     scale: 1.0
     offset: [0.0, 0.0, 0.0]
@@ -63,9 +67,10 @@ env:
       "LeftArm": "left_upper_arm"
       "LeftForeArm": "left_lower_arm"
 
+    velocity_source: derive
     loop:
-      velocity_extrapolate: false
-      velocity_from_first_frame: false
+      kind: auto
+      velocity_from_first_frame: true
       smooth: true
       blend_frames: 30
 

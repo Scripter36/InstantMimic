@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -429,7 +430,52 @@ class MuscleLayerRuntimeSpec:
         _validate_muscle_topology(self.dimensions, self.topology)
 
 
+@dataclass(frozen=True, slots=True)
+class MuscleActivationRuntimeSpec:
+    function: str = "clamp"
+    bias: float = 0.0
+    sigmoid_gain: float = 1.0
+    # The environment clamps executed ``identity`` activations to [0, 1]; the
+    # MUSUBI mean is projected from that same executed activation.
+    clamp_in_env: bool = True
+
+    def __post_init__(self) -> None:
+        if self.function not in {"clamp", "sigmoid", "identity"}:
+            raise ValueError(f"Unsupported activation function {self.function!r}")
+        if not math.isfinite(self.bias) or not (
+            math.isfinite(self.sigmoid_gain) and self.sigmoid_gain > 0
+        ):
+            raise ValueError(
+                "Muscle activation bias and gain must be finite and gain positive"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class MuscleActorRuntimeSpec:
+    layer: MuscleLayerRuntimeSpec
+    action_dim: int
+    activation: MuscleActivationRuntimeSpec = MuscleActivationRuntimeSpec()
+    clip_action: bool = False
+    state_dependent_scale: bool = False
+
+    def __post_init__(self) -> None:
+        indices = self.layer.output.active_torque_indices
+        width = self.layer.dimensions.torque_dim if indices is None else indices.numel()
+        if self.action_dim <= 0 or self.action_dim != width:
+            raise ValueError(
+                "MUSUBI policy action dimension must equal active torque width"
+            )
+        if self.layer.dimensions.obs_context_dim <= 0:
+            raise ValueError("MUSUBI requires a nonempty geometry observation context")
+        if self.state_dependent_scale and not self.clip_action:
+            raise ValueError(
+                "MUSUBI state-dependent scale requires feasible torque bounds"
+            )
+
+
 __all__ = (
+    "MuscleActivationRuntimeSpec",
+    "MuscleActorRuntimeSpec",
     "MuscleDimensionsSpec",
     "MuscleLayerRuntimeSpec",
     "MuscleMechanicsRuntimeSpec",

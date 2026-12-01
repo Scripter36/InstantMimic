@@ -75,8 +75,8 @@ def test_activation_actions_are_clamped_and_drive_muscle_forces() -> None:
         species="ostrich",
         include_muscle_observation_blocks=False,
         include_heading_frame_body_state_obs=True,
+        action_type="activation",
     )
-    cfg.action = {"type": "activation", "space": 120}
 
     env = gym.make("FreeMusco-Run-v0", cfg=cfg).unwrapped
     try:

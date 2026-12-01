@@ -16,7 +16,8 @@ env:
   - toes_l
   root_yaw_joint_name: pelvis_rotation
   forward_joint_name: pelvis_tx
-  qpos_observation_skip: forward_joint
+  observations:
+    qpos_skip: forward_joint
   torso_tilt_source: torso_upright
   target_forward_velocity: 3.0
   reward_track_sigma: 3.0

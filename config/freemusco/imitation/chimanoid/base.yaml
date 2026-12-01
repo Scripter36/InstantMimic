@@ -12,7 +12,11 @@ env:
   episode_length_s: 25.0
   motion_clip: rest_loop_2frame
   motion_data_dir: data/freemusco/animal/chimanoid/mocap
-  include_muscle_observation_blocks: true
+  loop_boundary_vel_from_first_frame: false
+  smooth_cycle: false
+  motion_velocity_source: prefer_recorded
+  observations:
+    muscle_state: {}
   imitation_profile:
     root_body_name: pelvis
     head_body_name: thorax

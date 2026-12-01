@@ -1,0 +1,91 @@
+# @package _global_
+# Hydra Defaults - full-motion MUSUBI config with direct VAE low-level pretraining
+defaults:
+  - base
+  - presets/musubi_mode@_global_
+  - presets/vae@_global_
+  - _self_
+
+env:
+  sim:
+    mjcf_path: "data/snu_humanoid/mjcf/snu_humanoid_ball_full_leg_self_collision_muscle.xml"
+    njmax: 384
+    nconmax: 32
+  scene:
+    num_envs: 4096
+  motion:
+    source:
+      - "data/snu_humanoid/motions/lafan/*.bvh"
+    cache_directory: "motion_cache/snu_lafan"
+    cache_mode: "auto"
+  reset:
+    motion_index:
+  observations:
+    root_target: false
+  adaptive_sampling:
+    method: reward_softmax_scaled
+    bin_seconds: 1.0
+    # Softmax temperature = focus_strength / episode length: 24 / 300 steps = 0.08.
+    focus_strength: 24.0
+    # Stored bin scores halve each time the sampler records, on average,
+    # 400 episode results per bin.
+    stale_half_life_passes: 400.0
+    ema_alpha: 0.25
+    random_sample_prob: 0.01
+
+models:
+  actor:
+    architecture: mlp
+    layers:
+      - 2048
+      - 1024
+      - 1024
+    activation: silu
+    normalization: none
+    distribution:
+      std: network
+      initial_log_std: -2.1
+      log_std_bounds: [-5.0, -0.5]
+      bound_mode: clamp
+      bound_loss:
+        weight: 0.1
+        margin: 0.0
+
+agent:
+  activation_regularization:
+    target: 0.0
+  activation_bounds:
+    tolerance_bounds: [0.0, 0.0]
+  discount_factor: 0.95
+  learning_epochs: 5
+  mini_batches: 4
+  learning_rate:
+    initial: 2.0e-5
+    bounds: [1e-06, 2.0e-4]
+    scheduler:
+      type: kl_adaptive
+      threshold: 0.03
+      factor: 1.5
+experiment:
+  directory: snu_humanoid/lafan/lafan_full_musubi_vae
+  write_interval: 5
+  episode_metrics_interval: 5
+  checkpoint:
+    periodic:
+      interval: 2000
+    best:
+      interval: 40
+      source: auto
+  writer_max_queue: 256
+  writer_flush_secs: 120
+trainer:
+  max_iterations: 32000
+  clip_failure_benchmark:
+    interval: 200
+    mode: anchor
+    window_steps: 180
+    batch_size: 4096
+    execution: subprocess
+    anchor_stride: 30
+    clip_indices:
+    history_filename: clip_failure_benchmark_history.jsonl

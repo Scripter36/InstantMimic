@@ -15,12 +15,22 @@ from typing import Any
 
 import torch
 
-from instantmimic.config.artifacts import load_artifact_semantic_config
-from instantmimic.config.schema import SemanticConfig
 from instantmimic.envs.config_access import get_value as _cfg_get
-from instantmimic.rl.build_specs import PPOAgentBuildSpec, lower_agent_build_spec
+from instantmimic.inference.latent_policy import (
+    _artifact_ppo_model_settings,
+    _infer_trunk_hidden_dims,
+    _require_state_dict,
+    _require_state_tensor,
+    _tensor_to_index_list,
+    _validate_runtime_obs_contract,
+    load_latent_checkpoint,
+)
 from instantmimic.rl.models.actor_critic import ActorCritic
-from instantmimic.rl.models.actor_critic_shared import build_trunk
+from instantmimic.rl.models.actor_critic_shared import (
+    build_trunk,
+    latent_concat_aligned_sequential_forward,
+    latent_concat_aligned_sequential_forward_from_parts,
+)
 from instantmimic.rl.models.distributions import (
     diagonal_gaussian_entropy,
     gaussian_tanh_log_prob,
@@ -37,6 +47,35 @@ from .agent import (
 
 _DEFAULT_LATENT_MIN_LOGVAR = -20.0
 _DEFAULT_LATENT_MAX_LOGVAR = 10.0
+
+
+def _contiguous_slices_from_indices(
+    indices: torch.Tensor, *, obs_dim: int, max_runs: int = 4
+) -> tuple[slice, ...] | None:
+    """Decompose a 1D non-negative index tensor into up to ``max_runs`` contiguous slices."""
+    if indices.ndim != 1 or indices.numel() <= 0:
+        return None
+    values = indices.detach().cpu().tolist()
+    first = int(values[0])
+    if not 0 <= first < obs_dim:
+        return None
+    runs: list[slice] = []
+    run_start = first
+    prev = first
+    for raw in values[1:]:
+        val = int(raw)
+        if not 0 <= val < obs_dim:
+            return None
+        if val == prev + 1:
+            prev = val
+            continue
+        runs.append(slice(run_start, prev + 1))
+        if len(runs) >= max_runs:
+            return None
+        run_start = val
+        prev = val
+    runs.append(slice(run_start, prev + 1))
+    return tuple(runs)
 
 
 def _bounded_latent_logvar(
@@ -175,24 +214,20 @@ def _evaluate_latent_policy_terms_from_latent_with_std_stats(
     out_policy_mean: torch.Tensor | None = None,
     out_policy_log_std: torch.Tensor | None = None,
     out_raw_log_std_bound_stats: torch.Tensor | None = None,
+    actor_features: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
-    actor_features = network._actor_features_from_policy_obs_and_latent(
-        policy_obs, posterior_latent
-    )
-    mean = network._policy_mean_from_features(actor_features)
-    if network.clamp_mean:
-        mean = mean.clamp(network.clamp_mean_min, network.clamp_mean_max)
-    log_std = network._policy_log_std(
-        mean,
-        features=actor_features,
+    if actor_features is None:
+        actor_features = network._actor_features_from_policy_obs_and_latent(
+            policy_obs, posterior_latent
+        )
+    mean, log_std, _ = network._policy_eval_distribution(
+        actor_features,
+        out_policy_mean=out_policy_mean,
+        out_policy_log_std=out_policy_log_std,
         out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
     )
-    if out_policy_mean is not None:
-        assert out_policy_log_std is not None
-        out_policy_mean.copy_(mean)
-        out_policy_log_std.copy_(log_std)
     std = log_std.exp()
     log_prob = gaussian_tanh_log_prob(
         actions,
@@ -207,7 +242,7 @@ def _evaluate_latent_policy_terms_from_latent_with_std_stats(
             else {}
         ),
     )
-    entropy = diagonal_gaussian_entropy(log_std)
+    entropy = diagonal_gaussian_entropy(log_std).expand_as(actions[..., :1])
     value_features = _latent_critic_features_from_policy_input(
         network,
         main_obs=main_obs,
@@ -237,7 +272,7 @@ def _latent_critic_features_from_policy_input(
     actor_features: torch.Tensor | None,
 ) -> torch.Tensor:
     if bool(getattr(network, "use_full_obs_critic", True)):
-        return network._mlp_forward(network.trunk, main_obs)
+        return network._critic_features(main_obs)
     if bool(getattr(network, "_share_latent_actor_critic", False)) and (
         not bool(getattr(network, "critic_use_detached_posterior_mu", False))
     ):
@@ -348,17 +383,11 @@ def _evaluate_latent_with_aux_terms_reusing_posterior_and_std_stats(
     out_policy_mean: torch.Tensor | None = None,
     out_policy_log_std: torch.Tensor | None = None,
     out_raw_log_std_bound_stats: torch.Tensor | None = None,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-]:
+    next_obs: torch.Tensor | None = None,
+    transition_done: torch.Tensor | None = None,
+    next_obs_indices: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
     main_obs = obs
-    policy_obs = network._extract_policy_obs(main_obs)
     privileged_obs = network._extract_privileged_obs(main_obs)
     posterior_mu, posterior_logvar = network._posterior_stats_from_privileged_obs(
         privileged_obs
@@ -371,6 +400,23 @@ def _evaluate_latent_with_aux_terms_reusing_posterior_and_std_stats(
         min_logvar=network.latent_min_logvar,
         max_logvar=network.latent_max_logvar,
     )
+    obs_slices = network._policy_obs_slices
+    actor_features = None
+    if (
+        obs_slices is not None
+        and 2 <= len(obs_slices) <= 4
+        and network.use_full_obs_critic
+        and type(network)._extract_policy_obs
+        is LatentPriorActorCritic._extract_policy_obs
+        and "_extract_policy_obs" not in network.__dict__
+    ):
+        actor_features, policy_obs = (
+            network._actor_features_from_policy_obs_parts_and_latent(
+                tuple(main_obs[..., part] for part in obs_slices), posterior_latent
+            )
+        )
+    else:
+        policy_obs = network._extract_policy_obs(main_obs)
     log_prob, values, entropy, std_mean, std_min, std_max = (
         _evaluate_latent_policy_terms_from_latent_with_std_stats(
             network,
@@ -381,6 +427,7 @@ def _evaluate_latent_with_aux_terms_reusing_posterior_and_std_stats(
                 network, posterior_latent=posterior_latent, posterior_mu=posterior_mu
             ),
             actions=actions,
+            actor_features=actor_features,
             out_policy_mean=out_policy_mean,
             out_policy_log_std=out_policy_log_std,
             out_raw_log_std_bound_stats=out_raw_log_std_bound_stats,
@@ -403,7 +450,14 @@ def _evaluate_latent_with_aux_terms_reusing_posterior_and_std_stats(
         )
         * network.latent_kl_weight
     )
-    return (log_prob, values, entropy, regularization_loss, std_mean, std_min, std_max)
+    terms = log_prob, values, entropy, regularization_loss, std_mean, std_min, std_max
+    if next_obs is None:
+        return terms
+    assert transition_done is not None
+    transition_loss = network._transition_loss_from_posterior(
+        posterior_mu, next_obs, transition_done, next_obs_indices
+    )
+    return (*terms, transition_loss)
 
 
 def is_latent_prior_enabled(cfg: Any) -> bool:
@@ -436,8 +490,10 @@ def resolve_latent_prior_network_build_spec(
     env_raw = getattr(runtime_spec, "env_raw", None)
     get_spec = getattr(env_raw, "get_latent_prior_obs_spec", None)
     if not callable(get_spec):
+        get_spec = getattr(env_raw, "get_deployable_obs_spec", None)
+    if not callable(get_spec):
         raise ValueError(
-            "agent.latent_prior.enabled requires env.get_latent_prior_obs_spec()."
+            "agent.latent_prior.enabled requires an environment observation partition."
         )
     obs_spec = dict(get_spec())
     policy_layers = list(actor_layers)
@@ -481,139 +537,9 @@ def resolve_latent_prior_network_build_spec(
     return (resolved_network_cls, resolved_network_kwargs)
 
 
-def _artifact_ppo_model_settings(config: SemanticConfig) -> dict[str, object]:
-    build_spec = lower_agent_build_spec(config)
-    if not isinstance(build_spec, PPOAgentBuildSpec):
-        raise RuntimeError("Low-level latent checkpoint must describe a PPO agent.")
-    actor = build_spec.actor
-    distribution = actor.distribution
-    if distribution is None:
-        raise RuntimeError(
-            "Low-level PPO artifact is missing actor distribution settings."
-        )
-    architectures = (
-        actor.architecture,
-        build_spec.critic.architecture if build_spec.critic else "mlp",
-    )
-    if any(architecture != "mlp" for architecture in architectures):
-        raise RuntimeError(
-            "Frozen latent policies currently require flat MLP actor and critic networks"
-        )
-    preprocessor = (
-        _cfg_get(config.agent, "state_preprocessor", None) or "RunningStandardScaler"
-    )
-    if preprocessor != "RunningStandardScaler":
-        raise RuntimeError(
-            "Frozen latent policies currently require RunningStandardScaler observations"
-        )
-    if distribution.parameterization != "log":
-        raise RuntimeError(
-            "Frozen latent policies currently require log standard-deviation parameters"
-        )
-    critic = build_spec.critic
-    actor_kwargs = actor.constructor_kwargs
-    critic_kwargs = critic.constructor_kwargs if critic is not None else actor_kwargs
-    return {
-        "squash_actions": distribution.action_transform == "tanh",
-        "activation": actor_kwargs["activation"],
-        "initial_log_std": distribution.initial_log_std,
-        "min_log_std": distribution.log_std_bounds[0],
-        "max_log_std": distribution.log_std_bounds[1],
-        "fixed_log_std": distribution.fixed_log_std,
-        "fixed_sigma": distribution.fixed_sigma,
-        "log_std_bound_mode": distribution.bound_mode,
-        "network_type": actor.architecture if build_spec.shared else "mlp",
-        "actor_network_type": None if build_spec.shared else actor.architecture,
-        "critic_network_type": None
-        if build_spec.shared or critic is None
-        else critic.architecture,
-        "use_layer_norm": actor_kwargs["normalization"] == "layer_norm",
-        "use_rms_norm": False,
-        "residual_scale": actor_kwargs.get(
-            "residual_scale", critic_kwargs.get("residual_scale", 1.0)
-        ),
-        "separate": not build_spec.shared,
-    }
-
-
-def _require_state_dict(
-    payload: Mapping[str, Any], key: str
-) -> dict[str, torch.Tensor]:
-    state = payload.get(key)
-    if not isinstance(state, dict):
-        raise RuntimeError(f"Checkpoint is missing a '{key}' state_dict.")
-    return state
-
-
-def _require_state_tensor(network_state: Mapping[str, Any], key: str) -> torch.Tensor:
-    value = network_state.get(key)
-    if not isinstance(value, torch.Tensor):
-        raise RuntimeError(f"Checkpoint network state is missing tensor '{key}'.")
-    return value
-
-
-def _tensor_to_index_list(network_state: Mapping[str, Any], key: str) -> list[int]:
-    tensor = _require_state_tensor(network_state, key)
-    if tensor.ndim != 1:
-        raise RuntimeError(
-            f"Checkpoint tensor '{key}' must be 1D, got shape {tuple(tensor.shape)}."
-        )
-    return [int(v) for v in tensor.detach().cpu().tolist()]
-
-
-def _infer_trunk_hidden_dims(
-    network_state: Mapping[str, Any], prefix: str
-) -> list[int]:
-    indexed_weights: list[tuple[int, torch.Tensor]] = []
-    prefix_parts = prefix.split(".")
-    for key, value in network_state.items():
-        parts = key.split(".")
-        if (
-            parts[: len(prefix_parts)] == prefix_parts
-            and len(parts) == len(prefix_parts) + 2
-            and (parts[-1] == "weight")
-            and parts[-2].isdigit()
-            and isinstance(value, torch.Tensor)
-            and (value.ndim == 2)
-        ):
-            indexed_weights.append((int(parts[-2]), value))
-    dims = [int(weight.shape[0]) for _, weight in sorted(indexed_weights)]
-    if not dims:
-        raise RuntimeError(f"Checkpoint is missing MLP weights for prefix '{prefix}'.")
-    return dims
-
-
-def _validate_runtime_obs_contract(
-    *,
-    checkpoint_policy_obs_indices: Sequence[int],
-    checkpoint_privileged_obs_indices: Sequence[int],
-    runtime_obs_spec: Mapping[str, Any],
-    obs_main_dim: int,
-) -> None:
-    runtime_policy_obs_indices = [
-        int(v) for v in runtime_obs_spec["policy_obs_indices"]
-    ]
-    runtime_privileged_obs_indices = [
-        int(v) for v in runtime_obs_spec["privileged_obs_indices"]
-    ]
-    if list(checkpoint_policy_obs_indices) != runtime_policy_obs_indices:
-        raise RuntimeError(
-            f"Low-level checkpoint policy_obs_indices do not match the current env runtime spec: checkpoint={list(checkpoint_policy_obs_indices)} runtime={runtime_policy_obs_indices}"
-        )
-    if list(checkpoint_privileged_obs_indices) != runtime_privileged_obs_indices:
-        raise RuntimeError(
-            f"Low-level checkpoint privileged_obs_indices do not match the current env runtime spec: checkpoint={list(checkpoint_privileged_obs_indices)} runtime={runtime_privileged_obs_indices}"
-        )
-    combined = list(checkpoint_policy_obs_indices) + list(
-        checkpoint_privileged_obs_indices
-    )
-    if combined and max(combined) >= int(obs_main_dim):
-        raise RuntimeError(
-            f"Low-level checkpoint observation indices exceed the current env obs_main_dim: max_index={max(combined)} obs_main_dim={int(obs_main_dim)}"
-        )
-
-
 class LatentPriorActorCritic(ActorCritic):
+    actor_only_old_policy_refresh = True
+
     def __init__(
         self,
         obs_dim: int,
@@ -657,6 +583,7 @@ class LatentPriorActorCritic(ActorCritic):
         latent_max_logvar: float = _DEFAULT_LATENT_MAX_LOGVAR,
         separate: bool = False,
         policy_mlp_bf16: bool = False,
+        **base_options: Any,
     ) -> None:
         effective_separate = bool(separate or use_full_obs_critic)
         super().__init__(
@@ -686,8 +613,8 @@ class LatentPriorActorCritic(ActorCritic):
             residual_scale=residual_scale,
             separate=effective_separate,
             policy_mlp_bf16=policy_mlp_bf16,
+            **base_options,
         )
-        self.obs_main_dim = int(obs_dim)
         self.latent_dim = int(latent_dim)
         if self.latent_dim <= 0:
             raise ValueError("latent_dim must be positive.")
@@ -736,6 +663,7 @@ class LatentPriorActorCritic(ActorCritic):
             )
         self.register_buffer("policy_obs_indices", policy_idx)
         self.register_buffer("privileged_obs_indices", privileged_idx)
+        self._refresh_latent_obs_slices()
         self.policy_obs_dim = int(policy_idx.numel())
         self.privileged_obs_dim = int(privileged_idx.numel())
         self.use_full_obs_critic = bool(use_full_obs_critic)
@@ -799,7 +727,7 @@ class LatentPriorActorCritic(ActorCritic):
                 )
         self.actor_feature_dim = int(actor_out_dim)
         self.critic_feature_dim = int(self.value_head.in_features)
-        self.policy_head = torch.nn.Linear(actor_out_dim, self.act_dim)
+        self._build_latent_policy_head(actor_out_dim)
         self.posterior_trunk, posterior_out_dim = build_trunk(
             self.privileged_obs_dim, posterior_hidden_dims, activation
         )
@@ -812,6 +740,9 @@ class LatentPriorActorCritic(ActorCritic):
         self.prior_logvar_head = torch.nn.Linear(prior_out_dim, self.latent_dim)
         self._use_standard_policy_fast_path = False
         self._use_standard_policy_evaluate_fast_path = False
+
+    def _build_latent_policy_head(self, actor_out_dim: int) -> None:
+        self.policy_head = torch.nn.Linear(actor_out_dim, self.act_dim)
 
     policy_obs_indices: torch.Tensor
     privileged_obs_indices: torch.Tensor
@@ -829,28 +760,81 @@ class LatentPriorActorCritic(ActorCritic):
     latent_ar1_phi: float
     zero_scalar: Callable[[], torch.Tensor]
 
+    def _refresh_latent_obs_slices(self) -> None:
+        self._policy_obs_slices = _contiguous_slices_from_indices(
+            self.policy_obs_indices, obs_dim=self.obs_main_dim
+        )
+        self._privileged_obs_slices = _contiguous_slices_from_indices(
+            self.privileged_obs_indices, obs_dim=self.obs_main_dim
+        )
+        self._policy_obs_slice = (
+            self._policy_obs_slices[0]
+            if self._policy_obs_slices is not None and len(self._policy_obs_slices) == 1
+            else None
+        )
+        self._privileged_obs_slice = (
+            self._privileged_obs_slices[0]
+            if self._privileged_obs_slices is not None
+            and len(self._privileged_obs_slices) == 1
+            else None
+        )
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        super()._load_from_state_dict(*args, **kwargs)
+        self._refresh_latent_obs_slices()
+
     def _extract_policy_obs(self, main_obs: torch.Tensor) -> torch.Tensor:
+        obs_slice = getattr(self, "_policy_obs_slice", None)
+        if obs_slice is not None:
+            return main_obs[..., obs_slice]
+        obs_slices = getattr(self, "_policy_obs_slices", None)
+        if obs_slices is not None:
+            return torch.cat(tuple(main_obs[..., s] for s in obs_slices), dim=-1)
         return torch.index_select(main_obs, -1, self.policy_obs_indices)
 
     def _extract_privileged_obs(self, main_obs: torch.Tensor) -> torch.Tensor:
+        obs_slice = getattr(self, "_privileged_obs_slice", None)
+        if obs_slice is not None:
+            return main_obs[..., obs_slice]
+        obs_slices = getattr(self, "_privileged_obs_slices", None)
+        if obs_slices is not None:
+            return torch.cat(tuple(main_obs[..., s] for s in obs_slices), dim=-1)
         return torch.index_select(main_obs, -1, self.privileged_obs_indices)
 
     def _prior_stats_from_policy_obs(
         self, policy_obs: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        features = self._mlp_forward(self.prior_trunk, policy_obs)
-        return (
-            self._mlp_forward(self.prior_mu_head, features),
-            self._mlp_forward(self.prior_logvar_head, features),
+        return self._mlp_trunk_and_head_pair(
+            self.prior_trunk,
+            self.prior_mu_head,
+            self.prior_logvar_head,
+            policy_obs,
+            align_in=8,
+            align_out=8,
+        )
+
+    def _prior_mu_from_policy_obs(self, policy_obs: torch.Tensor) -> torch.Tensor:
+        return self._mlp_trunk_and_head(
+            self.prior_trunk, self.prior_mu_head, policy_obs, align_in=8
         )
 
     def _posterior_stats_from_privileged_obs(
         self, privileged_obs: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        features = self._mlp_forward(self.posterior_trunk, privileged_obs)
-        return (
-            self._mlp_forward(self.posterior_mu_head, features),
-            self._mlp_forward(self.posterior_logvar_head, features),
+        return self._mlp_trunk_and_head_pair(
+            self.posterior_trunk,
+            self.posterior_mu_head,
+            self.posterior_logvar_head,
+            privileged_obs,
+            align_in=8,
+            align_out=8,
+        )
+
+    def _posterior_mu_from_privileged_obs(
+        self, privileged_obs: torch.Tensor
+    ) -> torch.Tensor:
+        return self._mlp_trunk_and_head(
+            self.posterior_trunk, self.posterior_mu_head, privileged_obs, align_in=8
         )
 
     def _sample_latent(
@@ -911,8 +895,7 @@ class LatentPriorActorCritic(ActorCritic):
 
     def _posterior_mu_from_main_obs(self, main_obs: torch.Tensor) -> torch.Tensor:
         privileged_obs = self._extract_privileged_obs(main_obs)
-        posterior_mu, _ = self._posterior_stats_from_privileged_obs(privileged_obs)
-        return posterior_mu
+        return self._posterior_mu_from_privileged_obs(privileged_obs)
 
     def latent_ar1_regularization_from_obs_sequence(
         self, obs: torch.Tensor, transition_done: torch.Tensor
@@ -929,9 +912,22 @@ class LatentPriorActorCritic(ActorCritic):
         if self.latent_ar1_weight <= 0.0:
             return self.zero_scalar()
         main_obs = obs
-        next_main_obs = next_obs
         posterior_mu = self._posterior_mu_from_main_obs(main_obs)
-        next_posterior_mu = self._posterior_mu_from_main_obs(next_main_obs)
+        return self._transition_loss_from_posterior(
+            posterior_mu, next_obs, transition_done, None
+        )
+
+    def _transition_loss_from_posterior(
+        self,
+        posterior_mu: torch.Tensor,
+        next_obs: torch.Tensor,
+        transition_done: torch.Tensor,
+        next_obs_indices: torch.Tensor | None,
+    ) -> torch.Tensor:
+        privileged_obs = self._extract_privileged_obs(next_obs)
+        if next_obs_indices is not None:
+            privileged_obs = privileged_obs.index_select(0, next_obs_indices)
+        next_posterior_mu = self._posterior_mu_from_privileged_obs(privileged_obs)
         ar1 = compute_latent_ar1_pair_regularization(
             posterior_mu, next_posterior_mu, transition_done, phi=self.latent_ar1_phi
         )
@@ -951,9 +947,34 @@ class LatentPriorActorCritic(ActorCritic):
         self, policy_obs: torch.Tensor, latent: torch.Tensor
     ) -> torch.Tensor:
         latent = latent.to(device=policy_obs.device, dtype=policy_obs.dtype)
-        return self._mlp_forward(
-            self.actor_trunk, torch.cat((policy_obs, latent), dim=-1)
+        return self._mlp_forward_with(
+            policy_obs,
+            lambda x: latent_concat_aligned_sequential_forward(
+                self.actor_trunk, x, latent
+            ),
         )
+
+    def _actor_features_from_policy_obs_parts_and_latent(
+        self, policy_obs_parts: Sequence[torch.Tensor], latent: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ref = policy_obs_parts[0]
+        latent = latent.to(device=ref.device, dtype=ref.dtype)
+        if self._policy_mlp_dtype_in_effect(ref.device.type) is None:
+            return latent_concat_aligned_sequential_forward_from_parts(
+                self.actor_trunk, policy_obs_parts, latent, align_in=8
+            )
+        with torch.autocast(
+            device_type=ref.device.type,
+            dtype=self.policy_mlp_dtype,
+            enabled=self.policy_mlp_dtype != torch.float32,
+            cache_enabled=False,
+        ):
+            features, policy_obs_view = (
+                latent_concat_aligned_sequential_forward_from_parts(
+                    self.actor_trunk, policy_obs_parts, latent, align_in=8
+                )
+            )
+        return features.float(), policy_obs_view
 
     def latent_policy_mean(
         self, obs: torch.Tensor, latent: torch.Tensor
@@ -973,7 +994,7 @@ class LatentPriorActorCritic(ActorCritic):
     ) -> torch.Tensor:
         policy_obs = self._extract_policy_obs(main_obs)
         if mode == "prior":
-            latent, _ = self._prior_stats_from_policy_obs(policy_obs)
+            latent = self._prior_mu_from_policy_obs(policy_obs)
         else:
             latent, _ = self._posterior_stats_from_privileged_obs(
                 self._extract_privileged_obs(main_obs)
@@ -1051,6 +1072,85 @@ class LatentPriorActorCritic(ActorCritic):
             out_actions.tanh_()
         elif self.clamp_mean:
             out_actions.clamp_(self.clamp_mean_min, self.clamp_mean_max)
+
+    @property
+    def supports_aligned_padded_obs(self) -> bool:
+        return type(self) is LatentPriorActorCritic and self.use_full_obs_critic
+
+    @property
+    def supports_critic_only_bootstrap(self) -> bool:
+        return type(self) is LatentPriorActorCritic and self.use_full_obs_critic
+
+    def critic_values_into(self, obs: torch.Tensor, out_values: torch.Tensor) -> None:
+        out_values.copy_(self._mlp_forward(self.value_head, self._critic_features(obs)))
+
+    @torch.no_grad()
+    def actor_act_into(
+        self,
+        obs: torch.Tensor,
+        out_actions: torch.Tensor,
+        out_log_probs: torch.Tensor,
+        eps: torch.Tensor | None = None,
+        *,
+        policy_aux: torch.Tensor | None = None,
+        out_policy_mean: torch.Tensor | None = None,
+        out_policy_log_std: torch.Tensor | None = None,
+        out_pre_squash_actions: torch.Tensor | None = None,
+    ) -> None:
+        """Sample the latent policy independently of the full-observation critic."""
+        latent, _ = self._sample_posterior_latent(
+            self._extract_privileged_obs(obs), eps=policy_aux
+        )
+        features = self._actor_features_from_policy_obs_and_latent(
+            self._extract_policy_obs(obs), latent
+        )
+        self._sample_policy_into_outputs(
+            features=features,
+            value_features=None,
+            mean=self._policy_mean_from_features(features),
+            out_actions=out_actions,
+            out_log_probs=out_log_probs,
+            out_values=None,
+            eps=eps,
+            out_policy_mean=out_policy_mean,
+            out_policy_log_std=out_policy_log_std,
+            out_pre_squash_actions=out_pre_squash_actions,
+        )
+
+    def evaluate_old_policy_log_probs(
+        self,
+        obs: torch.Tensor,
+        actions: torch.Tensor,
+        *,
+        policy_aux: torch.Tensor | None = None,
+        pre_squash_actions: torch.Tensor | None = None,
+        out_policy_mean: torch.Tensor | None = None,
+        out_policy_log_std: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        latent, _ = self._sample_posterior_latent(
+            self._extract_privileged_obs(obs), eps=policy_aux
+        )
+        features = self._actor_features_from_policy_obs_and_latent(
+            self._extract_policy_obs(obs), latent
+        )
+        mean, log_std, _ = self._policy_eval_distribution(
+            features,
+            out_policy_mean=out_policy_mean,
+            out_policy_log_std=out_policy_log_std,
+        )
+        return gaussian_tanh_log_prob(
+            actions,
+            mean,
+            log_std,
+            log_std.exp(),
+            squash=self.squash_actions,
+            epsilon=self._squash_epsilon,
+            **(
+                {"pre_squash_actions": pre_squash_actions}
+                if pre_squash_actions is not None
+                else {}
+            ),
+        )
 
     def act_into(
         self,
@@ -1442,6 +1542,26 @@ class LatentPriorActorCritic(ActorCritic):
             ),
         )
 
+    def evaluate_with_aux_and_transition_losses_and_std_stats(
+        self,
+        obs: torch.Tensor,
+        actions: torch.Tensor,
+        next_obs: torch.Tensor,
+        transition_done: torch.Tensor,
+        *,
+        next_obs_indices: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, ...]:
+        return _evaluate_latent_with_aux_terms_reusing_posterior_and_std_stats(
+            self,
+            obs,
+            actions,
+            next_obs=next_obs,
+            transition_done=transition_done,
+            next_obs_indices=next_obs_indices,
+            **kwargs,
+        )
+
     def evaluate_with_aux_losses_and_std_stats(
         self,
         obs: torch.Tensor,
@@ -1698,15 +1818,14 @@ class FrozenLatentPolicyAdapter:
         runtime_obs_spec: Mapping[str, Any],
     ) -> FrozenLatentPolicyAdapter:
         checkpoint_path = Path(checkpoint_path)
-        resolved_cfg = load_artifact_semantic_config(checkpoint_path)
+        resolved_cfg, payload = load_latent_checkpoint(checkpoint_path)
         model_settings = _artifact_ppo_model_settings(resolved_cfg)
-        payload = torch.load(checkpoint_path, map_location="cpu")
         network_state = _require_state_dict(payload, "network")
         policy_obs_indices = _tensor_to_index_list(network_state, "policy_obs_indices")
         privileged_obs_indices = _tensor_to_index_list(
             network_state, "privileged_obs_indices"
         )
-        obs_main_dim = int(obs_dim) - int(0)
+        obs_main_dim = int(obs_dim)
         if obs_main_dim <= 0:
             raise RuntimeError(
                 f"Low-level checkpoint requires a positive observation dimension, got {int(obs_dim)}."
@@ -1809,7 +1928,7 @@ class FrozenLatentPolicyAdapter:
         self.obs_scaler = RunningStandardScaler(
             self.obs_main_dim, device=self.device
         ).to(self.device)
-        payload = torch.load(Path(checkpoint_path), map_location=self.device)
+        _, payload = load_latent_checkpoint(checkpoint_path)
         try:
             self.network.load_state_dict(_require_state_dict(payload, "network"))
         except RuntimeError as exc:

@@ -27,6 +27,8 @@ from instantmimic.rl.ppo.agent import PPOAgent
 from instantmimic.rl.runtime import (
     agent_observation_output_views,
     copy_agent_observation_into,
+    install_musubi_replay_payload,
+    prepare_musubi_playback_payload,
 )
 from instantmimic.utils.network_precision import network_matmul_precision
 from instantmimic.utils.torch_warp_capture import capture_warp_graph
@@ -214,6 +216,16 @@ def _policy_sample_into(
         out_actions.copy_(sampled_actions)
 
 
+def _musubi_replay_output_kwargs(agent: Any) -> dict[str, torch.Tensor]:
+    """The agent's preallocated MUSUBI replay outputs, empty for other policies."""
+    replay_output_kwargs = getattr(agent, "musubi_replay_output_kwargs", None)
+    return replay_output_kwargs() if callable(replay_output_kwargs) else {}
+
+
+def _uses_musubi_replay_payload(agent: Any) -> bool:
+    return bool(_musubi_replay_output_kwargs(agent))
+
+
 @torch.no_grad()
 def _policy_sample_graph_safe_into(
     agent: PPOAgent,
@@ -222,17 +234,71 @@ def _policy_sample_graph_safe_into(
     out_log_probs: torch.Tensor,
     out_values: torch.Tensor,
 ) -> None:
-    """Sample through the same preallocated noise and evaluation path as rollout."""
+    """Sample through the same preallocated noise and evaluation path as rollout.
+
+    A MUSUBI actor draws its posterior latent from the agent's auxiliary noise
+    buffer and writes the activation and residual of this same sample into the
+    agent's preallocated replay buffers. Other policies sample exactly as before.
+    """
+    replay_kwargs = _musubi_replay_output_kwargs(agent)
+    if replay_kwargs:
+        replay_kwargs = {"policy_aux": agent._policy_aux_eps, **replay_kwargs}
     with network_matmul_precision():
         scaled_obs = agent._policy_scaled_obs
         agent._obs_scale_eval_into_fn(obs_policy, scaled_obs)
+        policy_eps = agent._fill_policy_noise_()
         agent._act_into_fn(
             scaled_obs,
             out_actions,
             out_log_probs,
             out_values,
-            agent._fill_policy_noise_(),
+            policy_eps,
+            **replay_kwargs,
         )
+
+
+@torch.no_grad()
+def _policy_sample_and_install_payload_into(
+    agent: PPOAgent,
+    env_raw: Any,
+    obs_policy: torch.Tensor,
+    out_actions: torch.Tensor,
+    out_log_probs: torch.Tensor,
+    out_values: torch.Tensor,
+) -> None:
+    """Sample playback actions and install the MUSUBI replay of that sample.
+
+    Reconstructing the replay from the sampled action would decode the
+    evaluation latent instead of the posterior latent that produced the action,
+    so the activation and residual written by the sampling call itself are
+    installed.
+    """
+    _policy_sample_graph_safe_into(
+        agent, obs_policy, out_actions, out_log_probs, out_values
+    )
+    install_musubi_replay_payload(agent, env_raw)
+
+
+@torch.no_grad()
+def _policy_sample_eager_into(
+    agent: PPOAgent,
+    env_raw: Any,
+    obs_policy: torch.Tensor,
+    out_actions: torch.Tensor,
+    out_log_probs: torch.Tensor,
+    out_values: torch.Tensor,
+) -> None:
+    """Eager stochastic playback step.
+
+    A MUSUBI agent installs the replay of its own sample; any other agent keeps
+    sampling through ``agent.act`` and its random-number stream.
+    """
+    if _uses_musubi_replay_payload(agent):
+        _policy_sample_and_install_payload_into(
+            agent, env_raw, obs_policy, out_actions, out_log_probs, out_values
+        )
+    else:
+        _policy_sample_into(agent, obs_policy, out_actions)
 
 
 def _maybe_build_compiled_playback_policy(
@@ -749,8 +815,9 @@ class _HeadlessPlaybackGraphRunner(_PlaybackGraphRunnerBase):
     def _step_graph_ops(self) -> None:
         with self._nvtx_range("playback_policy"):
             if self._stochastic_play:
-                _policy_sample_graph_safe_into(
+                _policy_sample_and_install_payload_into(
                     self._agent,
+                    self._env_raw,
                     self._obs_policy,
                     self._agent_actions,
                     self._log_probs,
@@ -762,6 +829,9 @@ class _HeadlessPlaybackGraphRunner(_PlaybackGraphRunnerBase):
                         self._obs_policy,
                         self._agent_actions,
                     )
+                prepare_musubi_playback_payload(
+                    self._agent, self._env_raw, self._obs_policy, self._agent_actions
+                )
         with self._nvtx_range("playback_env_step"):
             self._env_raw.step_with_io(
                 self._step_io,
@@ -1129,8 +1199,9 @@ class _PlaybackVideoStepGraphRunner(_PlaybackGraphRunnerBase):
                 self._tracking_metrics_runner._metric_ops()
         with self._nvtx_range("playback_policy"):
             if self._stochastic_play:
-                _policy_sample_graph_safe_into(
+                _policy_sample_and_install_payload_into(
                     self._agent,
+                    self._env_raw,
                     self._obs_policy,
                     self._agent_actions,
                     self._log_probs,
@@ -1148,6 +1219,9 @@ class _PlaybackVideoStepGraphRunner(_PlaybackGraphRunnerBase):
                             self._obs_policy,
                             self._agent_actions,
                         )
+                prepare_musubi_playback_payload(
+                    self._agent, self._env_raw, self._obs_policy, self._agent_actions
+                )
         with self._nvtx_range("playback_env_step"):
             self._env_raw.step_with_io(
                 self._step_io,
@@ -1276,6 +1350,7 @@ def _run_fast_headless_playback(
             step_truncated = graph_runner._next_truncated
         else:
             policy_mean_into(agent, obs_policy, agent_actions)
+            prepare_musubi_playback_payload(agent, env_raw, obs_policy, agent_actions)
             _, next_rewards, step_terminated, step_truncated, _ = (
                 _step_playback_env_with_io(
                     env_raw=env_raw,

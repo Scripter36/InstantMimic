@@ -13,6 +13,7 @@ import warp as wp
 
 from instantmimic.envs.config_access import get_block, get_value
 from instantmimic.motion.cache import model_signature
+from instantmimic.motion.loader import resolve_motion_loop_kind
 from instantmimic.rl.initial_state import InitialStateSpec
 from instantmimic.utils.mjw_kernels.private import quat_integrate, quat_sub
 
@@ -318,10 +319,13 @@ def _initial_state_fingerprint_source(env, settings: InitialStateSettings) -> st
 
 def _validate_pose_residual_trajectory_contract(env) -> None:
     loop = env.motion_settings.loop
-    if loop.smooth or loop.velocity_from_first_frame or loop.velocity_extrapolate:
+    if (loop.smooth or loop.velocity_from_first_frame) and any(
+        resolve_motion_loop_kind(source, loop.kind) == "wrap"
+        for source in env._resolved_motion_sources
+    ):
         raise ValueError(
-            "pose_residual_trajectory currently requires a noncyclic "
-            "zero-terminal velocity reference"
+            "pose_residual_trajectory currently requires an unsmoothed "
+            "reference with open endpoint differentiation"
         )
     if float(env.reset_settings.motion_rand_std) != 0.0:
         raise ValueError(

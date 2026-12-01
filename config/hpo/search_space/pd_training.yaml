@@ -11,15 +11,13 @@ parameter_space:
   - env.episode_length_s
   - env.action.scale
   - env.action.use_reference
-  - env.observations.include_root_target
-  - env.observations.previous_action
-  - env.observations.future_frames
-  - env.observations.future_frame_step
+  - env.observations.root_target
+  - env.observations.future_reference.frames
+  - env.observations.future_reference.step
   - env.motion.offset
   - env.motion.offset.0
   - env.motion.offset.1
   - env.motion.offset.2
-  - env.motion.loop.velocity_extrapolate
   - env.motion.loop.velocity_from_first_frame
   - env.motion.loop.smooth
   - env.motion.loop.blend_frames
@@ -86,6 +84,7 @@ parameter_space:
 # subtrees that stay fixed while the rest of env remains searchable.
 forbidden_prefixes:
   - schema_version
+  - env.schema_version
   - seed
   - task
   - trainer

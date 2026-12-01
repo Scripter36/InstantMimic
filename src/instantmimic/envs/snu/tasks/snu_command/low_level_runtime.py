@@ -5,13 +5,17 @@ import torch
 from instantmimic.envs.command.latent_low_level_state import LatentLowLevelState
 from instantmimic.envs.config_access import get_block, get_value
 from instantmimic.envs.snu.tasks.snu_imitation.snu_imitation_env import SNUImitationEnv
+from instantmimic.inference.latent_musubi import FrozenLatentActivationAdapter
 from instantmimic.rl.ppo.latent_prior import FrozenLatentPolicyAdapter
 
 
 def initialize_low_level_policy(env) -> None:
     action = get_block(env.cfg, "action")
-    if str(get_value(action, "type")) != "ctrl":
-        raise ValueError("Frozen humanoid command control requires action.type=ctrl")
+    action_type = get_value(action, "type")
+    if action_type not in {"ctrl", "activation"}:
+        raise ValueError(
+            "Frozen humanoid command control requires action.type=ctrl or activation"
+        )
     if bool(get_value(action, "use_reference", False)):
         raise ValueError(
             "Frozen downstream control requires action.use_reference=false"
@@ -24,17 +28,26 @@ def initialize_low_level_policy(env) -> None:
         spec["policy_obs_indices"], device=env.device, dtype=torch.long
     )
     obs_dim = int(spec["obs_main_dim"])
-    act_dim = int(env.model.nu)
+    if action_type == "activation":
+        act_dim = env.fast_muscle.policy_action_dim
+        adapter = FrozenLatentActivationAdapter.from_checkpoint(
+            checkpoint_path=env.cfg.low_level_checkpoint,
+            device=env.device,
+            muscle_names=env.fast_muscle.get_mechanics_view().muscle_names,
+            runtime_obs_spec=spec,
+        )
+    else:
+        act_dim = int(env.model.nu)
+        adapter = FrozenLatentPolicyAdapter.from_checkpoint(
+            checkpoint_path=env.cfg.low_level_checkpoint,
+            device=env.device,
+            obs_dim=obs_dim,
+            act_dim=act_dim,
+            runtime_obs_spec=spec,
+        )
     env.cfg.low_level_action_space = act_dim
-    adapter = FrozenLatentPolicyAdapter.from_checkpoint(
-        checkpoint_path=env.cfg.low_level_checkpoint,
-        device=env.device,
-        obs_dim=obs_dim,
-        act_dim=act_dim,
-        runtime_obs_spec=spec,
-    )
     latent_dim = adapter.latent_dim
-    append_prior = bool(env.cfg.low_level_append_prior_to_obs)
+    append_prior = env._append_prior_to_policy_observation
     policy_dim = (
         len(spec["policy_obs_indices"]) + 4 + (latent_dim if append_prior else 0)
     )
@@ -70,7 +83,8 @@ def initialize_low_level_policy(env) -> None:
     env.finalize_derived_spaces(
         observation_spec=policy_dim, action_spec=latent_dim, observations=env.obs_buf
     )
-    env.actions = state.environment_action_buffer
+    if action_type == "ctrl":
+        env.actions = state.environment_action_buffer
 
 
 def refresh_low_level_obs(env) -> None:
@@ -85,15 +99,11 @@ def capture_previous_latent_action(env) -> None:
 
 def apply_latent_action(env, actions: torch.Tensor) -> None:
     state = env.latent_low_level_state
-    state.latent_action_buffer.copy_(actions)
     refresh_low_level_obs(env)
-    state.prior_latent_buffer.copy_(state.adapter.prior_mean(state.observation_buffer))
-    state.total_latent_buffer.copy_(state.prior_latent_buffer)
-    state.total_latent_buffer.add_(state.latent_action_buffer * state.residual_scale)
-    state.environment_action_buffer.copy_(
-        state.adapter.policy_mean(state.observation_buffer, state.total_latent_buffer)
-    )
-    state.environment_action_buffer.clamp_(
-        -1.0 / state.action_scale, 1.0 / state.action_scale
-    )
-    state.environment_action_buffer.mul_(state.action_scale)
+    decoded = state.decode(actions)
+    if get_value(env.cfg.action, "type") == "activation":
+        env._control_pipeline.pre_physics_step(decoded)
+    else:
+        decoded.clamp_(-1.0 / state.action_scale, 1.0 / state.action_scale)
+        decoded.mul_(state.action_scale)
+        env.ref_frame_idx += 1

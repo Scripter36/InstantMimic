@@ -56,6 +56,11 @@ key names the registered id, and its `env` block is passed to the constructor as
 every field the task reads. `action_space` and `observation_space` are the
 widths of the action vector and of the `policy` observation.
 
+Families with versioned settings declare an `EnvConfigSchema` and validate
+their `cfg` at the start of the constructor. For example, Ant uses
+`env.schema_version: 2` and reads `env.observations.angular_velocity_scale`.
+The enclosing Hydra config uses top-level `schema_version: 1`.
+
 ## Task methods
 
 Every method works on all `num_envs` worlds at once. The base class allocates

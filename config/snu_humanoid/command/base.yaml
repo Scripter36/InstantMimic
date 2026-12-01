@@ -1,0 +1,256 @@
+# @package _global_
+# Shared downstream command config for frozen SNU humanoid latent policies.
+defaults:
+  - _self_
+
+schema_version: 1
+seed: -1
+task: "SNU-Command-v0"
+
+env:
+  # Bootstrap values required before the low-level run bundle is loaded.
+  # Robot-, action-, observation-, and motion-specific settings are restored
+  # from env.low_level_checkpoint at environment construction time.
+  schema_version: 2
+  sim:
+    mjcf_path: "data/snu_humanoid/mjcf/humanoid.xml"
+    hz: 120
+    integrator: implicitfast
+    render_interval: 1
+    njmax: 128
+    nconmax: 16
+    is_sparse: true
+  scene:
+    num_envs: 4096
+  viewer:
+    resolution: [1080, 1080]
+
+  use_cuda_graph: true
+  decimation: 4
+  episode_length_s: 10.0
+
+  action:
+    type: activation
+    space: 284
+
+  activation_visualization:
+    enabled: true
+    color_low: [0.194618, 0.242281, 0.318547, 0.300000]
+    color_high: [0.701102, 0.000000, 0.000000, 1.000000]
+    alpha: 0.95
+    interpolation: hsv
+    line_width: 3.0
+  muscle:
+    force_scale: 1.0
+    length_range: [0.2, 1.3]
+    passive_force:
+      env: true
+      actor: false
+  character_render_mode: mesh
+
+  low_level_action_space:
+  low_level_residual_scale: 1.0
+  command_residual_l2_weight: 0.0
+  command_residual_rate_weight: 0.0
+  low_level_config_autoload: true
+  command_alive_reward: 0.05
+  command_upright_weight: 0.1
+  command_fall_penalty: 0.0
+
+  motion:
+    source: ""
+    scale: 1.0
+    offset: [0.0, 0.0, 0.0]
+    loop:
+      velocity_from_first_frame: true
+      smooth: true
+      blend_frames: 30
+      kind: auto
+      mode: tail_warp
+    velocity_source: derive
+  spawn_offset: [0.0, 0.0, 0.01]
+  reset:
+    random_start: true
+    motion_noise_std: 0.02
+    motion:
+      source: []
+
+  # The SNU parent initializes imitation reward before command reward takes over.
+  reward:
+    alive: 0.05
+    tracking:
+      type: body_state
+      frame: world
+      weights:
+        position: 100.0
+        rotation: 5.0
+        linear_velocity: 0.1
+        angular_velocity: 0.1
+    end_effector:
+      position_root_relative: true
+    combination:
+      type: power_sum
+      q: 2.0
+
+  observations:
+    low_level:
+      root_target: {}
+      joint_state:
+        pose: 6d
+        velocity: qvel
+      future_reference:
+        frames: 3
+        step: 1
+      body_source: all
+      previous_action: false
+    prior_mean: {}
+
+  # Command reward replaces imitation reward, so imitation-specific termination
+  # and motion-end truncation must not leak into downstream training.
+  termination:
+    min_torso_height: 0.0
+    motion_end: false
+    nonfinite: true
+    early:
+      enabled: false
+      reward_threshold: -1.0
+      consecutive_steps: 4
+  track_done_reasons: true
+
+  adaptive_sampling:
+    enabled: false
+    metric: reward
+    blame: episode_start
+    chunk_size: 15
+    ema_alpha: 0.1
+    temperature: 0.05
+    decay_rate: 0.998
+    benchmark_beta: 0.0
+    random_sample_prob: 0.01
+    terminal_window_chunks: 4
+
+  nan_debug:
+    enabled: false
+    buffer_size: 120
+    max_env_videos: 4
+    output_directory: "nan_debug"
+    raise_on_nan: true
+
+  projectile:
+    count: 0
+    shape: ball
+    mass: 0.25
+    launch_interval_s: [0.0, 0.0]
+    launch_speed: [2.0, 4.0]
+    ball_radius: 0.1
+    box_half_extents: [0.1, 0.1, 0.1]
+    spawn_radius: [1.0, 2.0]
+    spawn_height: [0.3, 1.0]
+    target_torso_probability: 0.5
+    target_offset_std: 0.08
+    prediction_gain: 0.5
+    lifetime_s: 1.5
+    parking_position: [0.0, 0.0, -100.0]
+    rgba:
+
+  ghost_offset: [-1.5, 0.0, 0.0]
+  log_dir: ""
+
+  # Required CLI override. Runtime robot/action/motion settings are loaded
+  # from the checkpoint's run_bundle/config/train_config_resolved.yaml.
+  low_level_checkpoint:
+
+models:
+  shared: true
+  actor:
+    architecture: mlp
+    layers:
+      - 512
+      - 512
+      - 256
+    activation: silu
+    normalization: none
+    distribution:
+      std: parameter
+      initial_log_std: -0.5
+      log_std_bounds:
+        - -3.0
+        - 2.0
+      bound_mode: clamp
+      action_transform: none
+
+agent:
+  class: PPO
+  rollouts: 32
+  discount_factor: 0.95
+  time_limit_bootstrap: true
+  grad_norm_clip: 1.0
+  state_preprocessor: RunningStandardScaler
+  learning_epochs: 5
+  mini_batches: 4
+  value_preprocessor: RunningStandardScaler
+  ratio_clip: 0.2
+  value_clip: 0.2
+  clip_predicted_values: true
+  entropy_loss_scale: 0.0001
+  value_loss_scale: 2.0
+  gae_lambda: 0.95
+  latent_prior:
+    enabled: false
+  optimizer:
+    type: muon
+    nesterov: true
+    eps: 1.0e-7
+    weight_decay: 3.0e-5
+    adjust_lr_fn: match_rms_adamw
+    momentum: 0.95
+    ns_steps: 5
+    adamw:
+      betas: [0.9, 0.999]
+      eps: 2.0e-5
+      weight_decay: 3.0e-5
+      amsgrad: false
+  learning_rate:
+    initial: 5.0e-5
+    bounds: [1.0e-6, 4.0e-4]
+    scheduler:
+      type: kl_adaptive
+      threshold: 0.05
+      factor: 1.5
+
+trainer:
+  benchmark:
+
+experiment:
+  directory: snu_humanoid/command/base
+  write_interval: 5
+  episode_metrics_interval: 5
+  checkpoint:
+    periodic:
+      interval: 2000
+    best:
+      interval: 40
+      source: auto
+  writer_max_queue: 256
+  writer_flush_secs: 120
+  logger:
+    type: ${oc.env:INSTANTMIMIC_LOGGER,tensorboard}
+
+runtime:
+  compile: true
+  compile_mode: max-autotune-no-cudagraphs
+  precision: float32
+  nsys_nvtx_mode: launch
+  act_cuda_graph: true
+  update_cuda_graph: true
+
+play:
+  steps:
+  time_limit_policy: extend
+  done_policy: reset_continue
+  video:
+    enabled: false
+    length: 240
+  num_envs: 1
+  action:
+    mode: mean

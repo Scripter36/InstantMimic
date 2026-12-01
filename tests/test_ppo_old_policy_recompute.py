@@ -139,3 +139,9 @@ def test_the_compiled_update_recomputes_through_its_compiled_evaluation(
 
     assert metrics["clip_fraction"] == 0.0
     assert abs(metrics["kl"]) < 1.0e-6
+
+
+def test_plain_actor_critic_refreshes_through_the_update_evaluation() -> None:
+    agent = _agent("off", "sampled")
+    assert not agent.network.actor_only_old_policy_refresh
+    assert agent._evaluate_old_policy_log_probs_fn is None

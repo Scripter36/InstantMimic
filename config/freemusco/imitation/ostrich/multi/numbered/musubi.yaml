@@ -6,6 +6,9 @@ defaults:
 env:
   motion_clip: '0001'
   motion_loop: false
+  loop_boundary_vel_from_first_frame: false
+  smooth_cycle: false
+  motion_velocity_source: prefer_recorded
   random_init: false
   motion_clips:
   - '0001'

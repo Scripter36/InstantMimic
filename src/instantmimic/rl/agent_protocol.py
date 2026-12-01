@@ -73,6 +73,13 @@ class ObservationNormalizationAgent(Protocol):
 
 
 @runtime_checkable
+class MuscleForceCacheAgent(Protocol):
+    def mark_muscle_dynamics_lbs_rollout_force_cache_stale(self) -> None: ...
+
+    def mark_muscle_dynamics_lbs_rollout_force_cache_available(self) -> None: ...
+
+
+@runtime_checkable
 class CudaGraphCapturePreparationAgent(Protocol):
     def prepare_cuda_libraries_for_graph_capture(self) -> None: ...
 
@@ -82,6 +89,7 @@ __all__ = [
     "CheckpointRestoreMetadata",
     "CheckpointAgent",
     "CudaGraphCapturePreparationAgent",
+    "MuscleForceCacheAgent",
     "ObservationNormalizationAgent",
     "PlaybackPolicyAgent",
     "TrainingAgent",

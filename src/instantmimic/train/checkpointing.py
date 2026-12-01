@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -10,9 +11,18 @@ from time import perf_counter_ns
 from typing import Any
 
 import torch
-from omegaconf import OmegaConf
 
+from instantmimic.config.artifacts import (
+    MUSCLENN_POLICY_CONTRACT_RECORD,
+    RUN_BUNDLE_MANIFEST,
+    load_run_bundle_config,
+)
 from instantmimic.envs.config_access import get_value
+from instantmimic.envs.config_schema import EnvConfigSchema
+from instantmimic.envs.controls.fast_muscle.config_models import (
+    FastMuscleObservationSettings,
+)
+from instantmimic.envs.controls.fast_muscle.observation_schema import option
 from instantmimic.rl.checkpoint_io import load_checkpoint_payload
 from instantmimic.rl.checkpointing import (
     _fsync_parent_directory,
@@ -334,6 +344,16 @@ def _load_agent_checkpoint(
     checkpoint_path = Path(checkpoint_path)
     # Read checkpoint tensors on the host before initializing policy weights.
     payload = load_checkpoint_payload(checkpoint_path)
+    prepare_policy_init = getattr(agent.network, "prepare_policy_init", None)
+    if callable(prepare_policy_init):
+        network, scaler = prepare_policy_init(payload, agent.obs_scaler.state_dict())
+        agent.network.load_state_dict(network)
+        agent.obs_scaler.load_state_dict(scaler)
+        _LOGGER.info(
+            "Initialized command decoder and deployable observation scaler from %s",
+            checkpoint_path,
+        )
+        return
     network_state = payload["network"]
     current_state = agent.network.state_dict()
     filtered_state: dict[str, torch.Tensor] = {}
@@ -476,34 +496,21 @@ def _env_cfg_nested_get(cfg: Any, *keys: str, default: Any = None) -> Any:
     return current
 
 
-def _uses_v1_env_schema(env_cfg: Any) -> bool:
-    return get_value(env_cfg, "action", None) is not None
-
-
 def _policy_observation_contract(env_cfg: Any) -> dict[str, Any]:
-    if _uses_v1_env_schema(env_cfg):
-        previous_action = _env_cfg_nested_get(
-            env_cfg, "observations", "previous_action", default="action"
-        )
-        return {
-            "action_space": int(
-                _env_cfg_nested_get(env_cfg, "action", "space", default=0)
-            ),
-            "include_prev_actions_obs": previous_action is not None,
-            "observe_applied_torque": bool(
-                _env_cfg_nested_get(
-                    env_cfg, "observations", "applied_torque", default=False
-                )
-            ),
-        }
+    family = "MASS"
+    EnvConfigSchema(family, 2).validate(env_cfg)
+    observations = get_value(env_cfg, "observations", {})
     return {
-        "action_space": int(get_value(env_cfg, "action_space", 0)),
-        "include_prev_actions_obs": bool(
-            get_value(env_cfg, "include_prev_actions_obs", True)
+        "action.space": get_value(get_value(env_cfg, "action"), "space"),
+        "observations.fast_muscle": FastMuscleObservationSettings.from_observations(
+            observations, family=family
         ),
-        "observe_applied_torque": bool(
-            get_value(env_cfg, "observe_applied_torque", False)
-        ),
+        "observations.muscle_state": option(
+            observations, family, "muscle_state", default=True
+        )
+        is not None,
+        "observations.phase": option(observations, family, "phase", default=True)
+        is not None,
     }
 
 
@@ -511,6 +518,7 @@ def _validate_musclenn_only_resume_env_semantics(
     *,
     cfg: Any,
     resume_path: str | Path,
+    env: Any,
 ) -> None:
     bundle_cfg_path = _resume_bundle_config_path(resume_path)
     if not bundle_cfg_path.is_file():
@@ -520,17 +528,33 @@ def _validate_musclenn_only_resume_env_semantics(
         )
         return
 
-    resume_cfg = OmegaConf.load(bundle_cfg_path)
-    current_env_cfg = getattr(cfg, "env", None)
-    resume_env_cfg = getattr(resume_cfg, "env", None)
-    current_policy_contract = _policy_observation_contract(current_env_cfg)
-    resume_policy_contract = _policy_observation_contract(resume_env_cfg)
+    resume_cfg = load_run_bundle_config(bundle_cfg_path)
+    if resume_cfg.get("task") != cfg.task:
+        raise ValueError(
+            "trainer.training_stage='musclenn_only' requires a checkpoint from the same task."
+        )
+    resolve_contract = getattr(
+        env, "musclenn_resume_contract", _policy_observation_contract
+    )
+    current_policy_contract = resolve_contract(cfg.env)
+    resume_policy_contract = resolve_contract(resume_cfg.env)
     for key, current_value in current_policy_contract.items():
-        resume_value = resume_policy_contract[key]
-        if current_value != resume_value:
+        saved_value = resume_policy_contract.get(key)
+        if current_value != saved_value:
             raise ValueError(
                 "trainer.training_stage='musclenn_only' requires a checkpoint-compatible "
-                "policy observation contract "
-                f"for {key}: current={current_value!r}, checkpoint={resume_value!r} "
-                f"(from {bundle_cfg_path})."
+                f"policy observation contract for {key}: current={current_value!r}, "
+                f"checkpoint={saved_value!r} (from {bundle_cfg_path})."
+            )
+
+    realized_contract = getattr(env, "musclenn_resume_realized_contract", None)
+    manifest_path = bundle_cfg_path.parent.parent / RUN_BUNDLE_MANIFEST
+    if callable(realized_contract) and manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        saved_contract = manifest.get(MUSCLENN_POLICY_CONTRACT_RECORD)
+        current_contract = json.loads(json.dumps(realized_contract()))
+        if saved_contract is not None and saved_contract != current_contract:
+            raise ValueError(
+                "trainer.training_stage='musclenn_only' requires checkpoint-compatible "
+                f"realized action and observation layouts (from {manifest_path})."
             )

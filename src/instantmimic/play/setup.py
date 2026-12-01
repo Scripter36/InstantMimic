@@ -109,7 +109,8 @@ def build_playback_agent_runtime(
     scale_control_spec = get_env_control_runtime_spec(env)
     runtime_spec = resolve_agent_runtime_spec(env, control_spec=scale_control_spec)
     env_raw = runtime_spec.env_raw
-    resolved_env_cfg = environment_cfg if environment_cfg is not None else cfg.env
+    authored_env_cfg = environment_cfg if environment_cfg is not None else cfg.env
+    resolved_env_cfg = getattr(env_raw, "cfg", authored_env_cfg)
     num_envs = int(resolved_env_cfg.scene.num_envs)
     env_action_dim = int(resolved_env_cfg.action_space)
     agent_action_dim = int(runtime_spec.policy_action_dim)
@@ -136,6 +137,7 @@ def build_playback_agent_runtime(
         runtime_spec=runtime_spec,
         policy_action_scale_snapshot=scale_control_spec.policy_action_scale_snapshot,
         extra_kwargs=agent_extra_kwargs or None,
+        checkpoint_path=checkpoint_path,
     )
     bind_initial_state_agent_to_env(
         agent=agent,

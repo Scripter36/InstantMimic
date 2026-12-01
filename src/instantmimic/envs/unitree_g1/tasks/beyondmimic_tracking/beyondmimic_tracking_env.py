@@ -11,6 +11,7 @@ import torch
 import warp as wp
 
 from instantmimic.envs.config_access import get_value
+from instantmimic.envs.config_schema import EnvConfigSchema
 from instantmimic.envs.direct_rl_env import DirectRLEnv
 
 from . import optimized_runtime
@@ -97,6 +98,7 @@ def _qualified(name: str) -> str:
 
 
 class BeyondMimicTrackingEnv(DirectRLEnv):
+    env_config_schema = EnvConfigSchema("BeyondMimic Tracking", 1)
     """Torch reference path matching the pinned mjlab manager ordering."""
 
     cfg: BeyondMimicTrackingEnvCfg
@@ -117,6 +119,7 @@ class BeyondMimicTrackingEnv(DirectRLEnv):
         render_mode: str | None = None,
         **kwargs: Any,
     ) -> None:
+        self.env_config_schema.validate(cfg)
         self.optimized_runtime_state = None
         self._optimized_task_path = str(cfg.execution_mode) == "optimized"
         if str(cfg.execution_mode) not in {"reference", "optimized"}:

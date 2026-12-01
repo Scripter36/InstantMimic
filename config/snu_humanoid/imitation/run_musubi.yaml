@@ -27,3 +27,5 @@ experiment:
   episode_metrics_interval: 10
   writer_max_queue: 256
   writer_flush_secs: 120
+agent:
+  value_loss_scale: 6.0

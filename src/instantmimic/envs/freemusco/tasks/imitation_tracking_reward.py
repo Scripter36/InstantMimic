@@ -172,6 +172,7 @@ def build_tracking_reward_kernel(
     loop_root_quat: np.ndarray,
     loop_root_translation: np.ndarray,
     motion_frame_count: int,
+    velocity_valid_all_frames: bool,
 ):
     settings = resolve_reward_settings(cfg)
     if settings.action_smoothness_enabled:
@@ -232,11 +233,7 @@ def build_tracking_reward_kernel(
         vel_include_root=settings.velocity_include_root,
         ee_pos_root_relative=settings.ee_pos_root_relative,
         velocity_reward_seam_fade_frames=settings.velocity_seam_fade_frames,
-        vel_valid_all=bool(
-            cfg.get("loop_boundary_vel_from_first_frame", False)
-            or cfg.get("loop_boundary_vel_extrapolate", False)
-            or cfg.get("smooth_cycle", False)
-        ),
+        vel_valid_all=velocity_valid_all_frames,
         loop_root_q=tuple(float(v) for v in loop_root_quat.tolist()),
         loop_root_t=tuple(float(v) for v in loop_root_translation.tolist()),
         reward_power_q=settings.power_q,

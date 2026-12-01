@@ -5,6 +5,11 @@ defaults:
   - _self_
 
 env:
+  observations:
+    muscle_state: {}
+    heading_body_state: false
+    target_forward_velocity: false
+    velocity_error: false
   episode_length_s: 25.0
   reset_joint_range_scale: 1.0
   forward_velocity_source: sensor_subtreelinvel_x
@@ -12,14 +17,8 @@ env:
   reward_upright_scale: 0.0
   reward_direction_scale: 0.0
   reward_pose_regularization_scale: 0.0
-  include_muscle_observation_blocks: true
-  include_heading_frame_body_state_obs: false
-  observation_include_target_forward_velocity: false
-  observation_include_velocity_error: false
   termination_torso_tilt_mode: root_rot_y_abs
   max_joint_velocity: 0.0
-  observations:
-    actor_context: false
 models:
   actor:
     distribution:

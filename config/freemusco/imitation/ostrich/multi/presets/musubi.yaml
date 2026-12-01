@@ -2,3 +2,101 @@
 env:
   action:
     type: musubi
+    space: 120
+    scale:
+    - 460.0
+    - 1120.0
+    - 450.0
+    - 460.0
+    - 225.0
+    - 540.0
+    - 210.0
+    - 460.0
+    - 1120.0
+    - 450.0
+    - 460.0
+    - 225.0
+    - 540.0
+    - 215.0
+    - 115.0
+    - 62.0
+    - 145.0
+    - 83.0
+    - 165.0
+    - 115.0
+    - 215.0
+    - 125.0
+    - 225.0
+    - 145.0
+    - 235.0
+    - 170.0
+    - 245.0
+    - 195.0
+    - 250.0
+    - 195.0
+    - 255.0
+    - 195.0
+    - 250.0
+    - 195.0
+    - 240.0
+    - 195.0
+    - 240.0
+    - 190.0
+    - 200.0
+    - 170.0
+    - 155.0
+    - 145.0
+    - 140.0
+    - 120.0
+    - 99.0
+    - 95.0
+    - 105.0
+    - 71.0
+    - 8.0
+    - 34.0
+    activation:
+      function: clamp
+      clamp_in_env: true
+    bounds:
+      env_clip: false
+      actor_clip: false
+    adaptive_scale:
+      enabled: false
+      percentile: 95.0
+      margin: 1.0
+      ema_alpha: 0.15
+      sample_count: 4096
+      batch_size: 512
+      warmup_updates: 5
+      update_interval: 1
+      min_scale: 0.001
+      update_ratio:
+      - 0.95
+      - 1.05
+  muscle:
+    passive_force:
+      env: false
+      actor: true
+  use_parallelized_kernel_launch: true
+  use_optimized_kernel: true
+agent:
+  optimizer:
+    type: adamw
+    weight_decay: 3.0e-05
+    eps: 2.0e-05
+  activation_regularization:
+    weight: 0.1
+    target: 0.0
+  activation_bounds:
+    weight: 1.0
+    tolerance_bounds:
+    - 0.0
+    - 0.0
+models:
+  actor:
+    distribution:
+      initial_log_std: -2.1
+    layers:
+    - 1024
+    - 512
+    - 512

@@ -124,6 +124,9 @@ def _file_tail(path: Path, *, max_chars: int = 4000) -> str:
     return text[-max_chars:]
 
 
+WORKER_MODULE = "instantmimic.train.clip_failure_benchmark_worker"
+
+
 class PersistentClipFailureBenchmarkWorker:
     def __init__(
         self,
@@ -150,12 +153,8 @@ class PersistentClipFailureBenchmarkWorker:
         framework_root = repo_root()
         command = [
             sys.executable,
-            str(
-                framework_root
-                / "scripts"
-                / "analysis"
-                / "run_clip_failure_benchmark_worker.py"
-            ),
+            "-m",
+            WORKER_MODULE,
             "--persistent",
             "--config-name",
             str(config_name),

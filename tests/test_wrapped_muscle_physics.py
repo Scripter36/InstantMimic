@@ -22,7 +22,7 @@ def wrapped_physics(force_velocity=False, graph=False):
     cfg = build_freemusco_imitation_cfg(species="ostrich", mass=True)
     cfg.muscle = {"force_velocity": {"enabled": force_velocity}}
     cfg.use_cuda_graph = graph
-    cfg.include_muscle_observation_blocks = True
+    cfg.observations["muscle_state"] = {}
     env = FreemuscoImitationEnv(cfg)
     try:
         env.reset()

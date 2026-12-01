@@ -15,7 +15,7 @@ from instantmimic.muscle.runtime_specs import (
 )
 
 
-def make_muscle_layer(
+def make_muscle_spec(
     device: str | torch.device = "cpu",
     *,
     muscle_count: int = 3,
@@ -24,7 +24,7 @@ def make_muscle_layer(
     uses_lbs: bool = False,
     native_tile: bool = False,
     force_velocity: bool = False,
-) -> MuscleDynamicsLayer:
+) -> MuscleLayerRuntimeSpec:
     """A two-body, waypoint-projected layer with one segment per muscle.
 
     The lower waypoint sits one metre above the root and the upper one above
@@ -82,7 +82,7 @@ def make_muscle_layer(
             device=device,
         ),
     )
-    spec = MuscleLayerRuntimeSpec(
+    return MuscleLayerRuntimeSpec(
         dimensions=MuscleDimensionsSpec(
             obs_context_dim=context_dim,
             body_count=2,
@@ -134,7 +134,10 @@ def make_muscle_layer(
         ),
         topology=topology,
     )
-    return MuscleDynamicsLayer(spec)
+
+
+def make_muscle_layer(*args, **kwargs) -> MuscleDynamicsLayer:
+    return MuscleDynamicsLayer(make_muscle_spec(*args, **kwargs))
 
 
 def make_force_velocity_layer(

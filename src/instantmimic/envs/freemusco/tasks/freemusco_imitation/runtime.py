@@ -655,27 +655,23 @@ def _load_motion_library(self, profile: FreemuscoImitationProfile) -> MocapLibra
         )
 
     library = MocapLibrary.from_clips(clips=motion_clips, device=self.device)
-    if self._motion_loop and bool(self.cfg.get("smooth_cycle", False)):
-        if profile.smoothing_mode == "extrapolated_root_cycle":
-            library = smooth_mocap_library(
-                library,
-                model=self.model,
-                root_body_name=profile.root_body_name,
-                control_dt=float(self.step_dt),
-                smooth_cycle_blend_frames=int(
-                    self.cfg.get("smooth_cycle_blend_frames", 30)
-                ),
-                device=self.device,
-                reference_body_start=profile.reference_body_start,
-                reference_body_count_offset=profile.reference_body_count_offset,
-                root_qpos_position_indices=profile.root_qpos_position_indices,
-                root_qpos_rotation_indices=profile.root_qpos_rotation_indices,
-                vertical_axis=profile.loop_vertical_axis,
-            )
-        elif profile.smoothing_mode != "none":
-            raise ValueError(
-                f"Unsupported imitation smoothing capability: {profile.smoothing_mode!r}."
-            )
+    recipe = self._motion_recipe
+    if recipe.derive:
+        library = smooth_mocap_library(
+            library,
+            model=self.model,
+            root_body_name=profile.root_body_name,
+            control_dt=float(self.step_dt),
+            smooth_cycle_blend_frames=recipe.blend_frames if recipe.smooth else None,
+            loop_boundary_vel_from_first_frame=recipe.from_first_frame,
+            loop_boundary_vel_extrapolate=recipe.extrapolate,
+            device=self.device,
+            reference_body_start=profile.reference_body_start,
+            reference_body_count_offset=profile.reference_body_count_offset,
+            root_qpos_position_indices=profile.root_qpos_position_indices,
+            root_qpos_rotation_indices=profile.root_qpos_rotation_indices,
+            vertical_axis=profile.loop_vertical_axis,
+        )
     return library
 
 
@@ -732,8 +728,7 @@ def _compute_clip_loop_reference_transforms(
 
 
 def initialize(self, cfg, render_mode: str | None = None, **kwargs) -> None:
-    profile = FreemuscoImitationProfile.from_cfg(cfg)
-    self._imitation_profile = profile
+    profile = self._imitation_profile
     self.root_body_id = resolve_id(
         self.model, mujoco.mjtObj.mjOBJ_BODY, profile.root_body_name
     )
@@ -856,9 +851,7 @@ def initialize(self, cfg, render_mode: str | None = None, **kwargs) -> None:
     del self._motion_reference_payload
 
     nbody = int(self.model.nbody)
-    include_phase = profile.phase_observation_mode == "required" or bool(
-        self.cfg.get("include_phase_in_policy_obs", True)
-    )
+    include_phase = self._include_phase
     phase_dim = 2 if include_phase else 0
     self._init_observation_and_reward_buffers(
         nbody_obs=int(self.model.nbody - profile.reference_body_count_offset),

@@ -1,0 +1,96 @@
+cff-version: 1.2.0
+message: >-
+  If you use InstantMimic, please cite the paper below. If you use its
+  muscle-driven control, please also cite MUSUBI, listed under references.
+title: InstantMimic
+abstract: >-
+  A GPU-native reinforcement-learning system for physics-based character
+  skills. Built on MuJoCo Warp, it keeps simulation, environment computation,
+  policy inference and policy optimization in a single GPU-resident training
+  loop.
+type: software
+license: Apache-2.0
+repository-code: "https://github.com/Scripter36/InstantMimic"
+url: "https://instantmimic.readthedocs.io/"
+authors:
+  - family-names: Choi
+    given-names: Ikjun
+    orcid: "https://orcid.org/0009-0004-5274-8739"
+    affiliation: Seoul National University
+  - family-names: Leem
+    given-names: Geonho
+    orcid: "https://orcid.org/0009-0001-5236-4389"
+    affiliation: Seoul National University
+  - family-names: Won
+    given-names: Jungdam
+    orcid: "https://orcid.org/0000-0001-5510-6425"
+    affiliation: Seoul National University
+
+preferred-citation:
+  type: conference-paper
+  title: >-
+    InstantMimic: A High Performance System for Learning Physics-based Skills
+    in Seconds
+  year: 2026
+  doi: 10.1145/3829340.3842170
+  url: "https://doi.org/10.1145/3829340.3842170"
+  isbn: 979-8-4007-2842-6
+  collection-title: Proceedings of the SIGGRAPH Asia 2026 Conference Papers
+  conference:
+    name: "SIGGRAPH Asia 2026 Conference Papers (SA Conference Papers '26)"
+    city: Kuala Lumpur
+    country: MY
+  publisher:
+    name: Association for Computing Machinery
+    city: New York
+    region: NY
+    country: US
+  pages: 9
+  authors:
+    - family-names: Choi
+      given-names: Ikjun
+      orcid: "https://orcid.org/0009-0004-5274-8739"
+      affiliation: Seoul National University
+    - family-names: Leem
+      given-names: Geonho
+      orcid: "https://orcid.org/0009-0001-5236-4389"
+      affiliation: Seoul National University
+    - family-names: Won
+      given-names: Jungdam
+      orcid: "https://orcid.org/0000-0001-5510-6425"
+      affiliation: Seoul National University
+
+references:
+  - type: conference-paper
+    title: >-
+      MUSUBI: Musculoskeletal Control Using Torque-Space Exploration with
+      Built-In Muscle Dynamics
+    year: 2026
+    doi: 10.1145/3829340.3842169
+    url: "https://doi.org/10.1145/3829340.3842169"
+    isbn: 979-8-4007-2842-6
+    collection-title: Proceedings of the SIGGRAPH Asia 2026 Conference Papers
+    conference:
+      name: "SIGGRAPH Asia 2026 Conference Papers (SA Conference Papers '26)"
+      city: Kuala Lumpur
+      country: MY
+    publisher:
+      name: Association for Computing Machinery
+      city: New York
+      region: NY
+      country: US
+    notes: "Article 51."
+    pages: 10
+    authors:
+      - family-names: Choi
+        given-names: Ikjun
+        orcid: "https://orcid.org/0009-0004-5274-8739"
+        affiliation: Seoul National University
+      - family-names: Park
+        given-names: Jungnam
+        orcid: "https://orcid.org/0000-0002-3694-093X"
+        affiliation: Seoul National University
+      - family-names: Won
+        given-names: Jungdam
+        orcid: "https://orcid.org/0000-0001-5510-6425"
+        affiliation: Seoul National University

@@ -1,0 +1,21 @@
+# @package _global_
+defaults:
+- /freemusco/run/chimanoid/musubi
+- _self_
+env:
+  action:
+    adaptive_scale:
+      enabled: false
+models:
+  actor:
+    distribution:
+      action_transform: none
+      initial_log_std: -2.1
+experiment:
+  directory: freemusco/experiments/ablation/run/chimanoid/musubi_no_adaptive_scale
+  write_interval: 3
+  episode_metrics_interval: 3
+  writer_max_queue: 256
+  writer_flush_secs: 120
+trainer:
+  max_iterations: 500

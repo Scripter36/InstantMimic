@@ -22,8 +22,9 @@ hyperparameters and porting environments from other frameworks, as was done for
   evaluation, checkpoints and resuming.
 - [Writing an environment](guides/writing-environments.md): the methods a task
   implements, the order of a step and the state each method can rely on.
-- [Muscle simulation and control](guides/muscle-control.md): MUSUBI, its MASS
-  and direct-control baselines, and the SNU and FreeMusco models.
+- [Muscle simulation and control](guides/muscle-control.md): MUSUBI, its latent
+  policies for downstream tasks, its MASS and direct-control baselines, and the
+  SNU and FreeMusco models.
 - [AMASS motions and latent policies](data/amass-retargeting.md): preparing
   AMASS, training a latent policy and point-goal navigation.
 - [BeyondMimic](guides/beyondmimic.md): Unitree G1 motion tracking.

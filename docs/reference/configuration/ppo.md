@@ -92,11 +92,21 @@ rewards with `RunningReturnScaler`.
 
 ## Optional blocks
 
-- `activation_regularization` adds a penalty on the policy mean for the muscle
-  activation baselines (see
-  [Muscle simulation and control](../../guides/muscle-control.md#direct-control-baselines)).
+- `activation_regularization` adds `weight * mean((x - target)^2)` to the
+  policy loss, where $x$ is the policy mean for the muscle activation baselines
+  (see
+  [Muscle simulation and control](../../guides/muscle-control.md#direct-control-baselines))
+  and the activations for MUSUBI.
+- `activation_bounds` adds the MUSUBI boundary loss and requires
+  `env.action.type: musubi`. With $a$ the actor output for a muscle plus
+  `env.action.activation.bias`, before `activation.function` is applied, it
+  penalizes $\max(0, -(a + l))^2 + \max(0, a - (1 + u))^2$, averaged and
+  multiplied by `weight`, where `tolerance_bounds` is $[l, u]$ with $l, u \ge 0$.
+  Omit the block, set it to null or set `weight: 0` to turn the loss off (see
+  [MUSUBI](../../guides/muscle-control.md#musubi)).
 - `latent_prior` turns the policy into the latent (VAE) policy used by the
-  [AMASS tasks](../../data/amass-retargeting.md).
+  [AMASS tasks](../../data/amass-retargeting.md) and the
+  [MUSUBI downstream tasks](../../guides/muscle-control.md#latent-policies-and-downstream-tasks).
 
 ## Network precision
 

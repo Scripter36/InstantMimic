@@ -9,11 +9,16 @@ import numpy as np
 import torch
 import warp as wp
 
+from instantmimic.envs.config_schema import EnvConfigSchema
 from instantmimic.envs.controls.fast_muscle.bindings import (
     FastMuscleExecutionBindings,
     FastMuscleMotionReferenceBindings,
 )
 from instantmimic.envs.controls.fast_muscle.config_models import (
+    ActionSettings,
+    ActivationVisualizationSettings,
+    FastMuscleObservationSettings,
+    MuscleSettings,
     set_runtime_action_space,
 )
 from instantmimic.envs.controls.fast_muscle.controller import (
@@ -36,8 +41,10 @@ from instantmimic.motion import (
     materialize_mujoco_reference_payload,
 )
 from instantmimic.muscle.parsing.mjcf import FastMuscleBootstrap
+from instantmimic.rendering.character import resolve_character_render_mode
 from instantmimic.utils.project_paths import resolve_project_path
 
+from .imitation_observation_config import IMITATION, MotionRecipe, parse_observations
 from .imitation_tracking_reward import (
     build_joint_reward_metadata,
     build_reward_body_indices,
@@ -66,13 +73,39 @@ def resolve_imitation_runtime(cfg):
 
 
 class FreemuscoImitationEnv(FastMuscleEnvMixin, DirectRLEnv):
+    env_config_schema = EnvConfigSchema(IMITATION, 2)
     _freemusco_species_name = "freemusco"
 
     def __init__(self, cfg, render_mode: str | None = None, **kwargs) -> None:
+        self.env_config_schema.validate(cfg)
         self.cfg = cfg
-        self._fast_muscle_settings = FastMuscleControlSettings.from_cfg(cfg)
-        set_runtime_action_space(cfg, self._fast_muscle_settings.action.space)
+        action = ActionSettings.from_env_cfg(cfg)
+        family = self.env_config_schema.family
         self._imitation_runtime = resolve_imitation_runtime(cfg)
+        self._imitation_profile = (
+            self._imitation_runtime.FreemuscoImitationProfile.from_cfg(cfg)
+        )
+        self._include_muscle_observation_blocks, self._include_phase, block = (
+            parse_observations(
+                cfg,
+                family=family,
+                phase_required=self._imitation_profile.phase_observation_mode
+                == "required",
+            )
+        )
+        self._motion_recipe = MotionRecipe.from_cfg(
+            cfg, family=family, smoothing_mode=self._imitation_profile.smoothing_mode
+        )
+        self._fast_muscle_settings = FastMuscleControlSettings.from_validated(
+            action=action,
+            muscle=MuscleSettings.from_env_cfg(cfg),
+            visualization=ActivationVisualizationSettings.from_env_cfg(cfg),
+            character_render_mode=resolve_character_render_mode(cfg),
+            observations=FastMuscleObservationSettings.from_observations(
+                block, family=family
+            ),
+        )
+        set_runtime_action_space(cfg, self._fast_muscle_settings.action.space)
         self._freemusco_species_name = str(getattr(self.cfg, "species", "freemusco"))
         super().__init__(cfg, render_mode=render_mode, **kwargs)
         self._imitation_runtime.initialize(
@@ -114,9 +147,6 @@ class FreemuscoImitationEnv(FastMuscleEnvMixin, DirectRLEnv):
             (self.num_envs, int(self.fast_muscle.policy_action_dim)),
             device=self.device,
             dtype=torch.float32,
-        )
-        self._include_muscle_observation_blocks = bool(
-            self.cfg.get("include_muscle_observation_blocks", True)
         )
 
     def _init_motion_runtime_flags(self) -> None:
@@ -254,6 +284,7 @@ class FreemuscoImitationEnv(FastMuscleEnvMixin, DirectRLEnv):
             loop_root_quat=loop_root_quat,
             loop_root_translation=loop_root_translation,
             motion_frame_count=motion_frame_count,
+            velocity_valid_all_frames=self._motion_recipe.reward_all_frames,
         )
         self.body_state_frame_sigma_multiplier = torch.ones(
             (motion_frame_count, 4), device=self.device, dtype=torch.float32

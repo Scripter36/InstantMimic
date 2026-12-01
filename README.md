@@ -33,24 +33,27 @@ collection and PPO updates all stay on the GPU and run as CUDA graphs. The
 and timings behind the clips above.
 
 > [!NOTE]
-> Coming from the MUSUBI paper? See
-> [Muscle simulation and control](https://instantmimic.readthedocs.io/en/latest/guides/muscle-control/).
+> Here for MUSUBI? The code (with PPO) and the configs for the paper's
+> experiments are in this repository. See
+> [Muscle simulation and control](https://instantmimic.readthedocs.io/en/latest/guides/muscle-control/)
+> and the [project page](https://scripter36.github.io/projects/musubi/).
 
 ## What's included
 
 | Task | Example config | Guide |
 | --- | --- | --- |
 | Motion imitation with a PD humanoid: walk, run, spinkick, backflip and cartwheel | `humanoid/imitation/walk_pd` | [First run](https://instantmimic.readthedocs.io/en/latest/getting-started/first-run/) |
-| Muscle-actuated characters: SNU humanoid, FreeMusco ostrich and Chimanoid | `snu_humanoid/imitation/walk_musubi` | [Muscle control](https://instantmimic.readthedocs.io/en/latest/guides/muscle-control/) |
+| MUSUBI muscle control for the SNU humanoid, FreeMusco ostrich and Chimanoid, with its baselines, latent policies and point-goal and velocity commands | `snu_humanoid/imitation/walk_musubi` | [Muscle control](https://instantmimic.readthedocs.io/en/latest/guides/muscle-control/) |
 | Latent policies trained on AMASS, and point-goal navigation on top of them | `humanoid/amass/imitation/phc_train_pd_vae` | [AMASS](https://instantmimic.readthedocs.io/en/latest/data/amass-retargeting/) |
 | Hyperparameter searches planned by an LLM agent | `config/hpo/` | [HPO](https://instantmimic.readthedocs.io/en/latest/guides/hpo/) |
 | Example port from another framework: BeyondMimic's Unitree G1 motion tracking | `unitree_g1/beyondmimic/side_kick` | [BeyondMimic](https://instantmimic.readthedocs.io/en/latest/guides/beyondmimic/) |
 
 ## Getting started
 
-InstantMimic needs an NVIDIA GPU with driver 595.71.05 or newer, and
-[uv](https://docs.astral.sh/uv/getting-started/installation/), which also
-installs Python 3.12 if it is missing.
+InstantMimic needs an NVIDIA GPU with driver 595.71.05 or newer (R595 or newer
+on Windows), and [uv](https://docs.astral.sh/uv/getting-started/installation/),
+which also installs Python 3.12 if it is missing. The default training path uses
+Triton, whose official support starts at NVIDIA Ampere (compute capability 8.0).
 
 If you use a coding agent, the quickest start is the
 [InstantMimic skill](https://instantmimic.readthedocs.io/en/latest/guides/assistant-workflows/#start-without-a-checkout):
@@ -140,12 +143,39 @@ uv run --group docs mkdocs serve
 If you use InstantMimic in your research, please cite:
 
 ```bibtex
-@inproceedings{choi2026instantmimic,
-  title     = {{InstantMimic}: A High Performance System for Learning Physics-based Skills in Seconds},
-  author    = {Choi, Ikjun and Leem, Geonho and Won, Jungdam},
-  booktitle = {SIGGRAPH Asia 2026 Conference Papers},
-  year      = {2026},
-  doi       = {10.1145/3829340.3842170}
+@inproceedings{10.1145/3829340.3842170,
+  author = {Choi, Ikjun and Leem, Geonho and Won, Jungdam},
+  title = {InstantMimic: A High Performance System for Learning Physics-based Skills in Seconds},
+  year = {2026},
+  isbn = {9798400728426},
+  publisher = {Association for Computing Machinery},
+  address = {New York, NY, USA},
+  url = {https://doi.org/10.1145/3829340.3842170},
+  doi = {10.1145/3829340.3842170},
+  booktitle = {Proceedings of the SIGGRAPH Asia 2026 Conference Papers},
+  numpages = {9},
+  location = {Kuala Lumpur, Malaysia},
+  series = {SA Conference Papers '26}
+}
+```
+
+If you use MUSUBI or the muscle-actuated control, please also cite:
+
+```bibtex
+@inproceedings{10.1145/3829340.3842169,
+  author = {Choi, Ikjun and Park, Jungnam and Won, Jungdam},
+  title = {MUSUBI: Musculoskeletal Control Using Torque-Space Exploration with Built-In Muscle Dynamics},
+  year = {2026},
+  isbn = {9798400728426},
+  publisher = {Association for Computing Machinery},
+  address = {New York, NY, USA},
+  url = {https://doi.org/10.1145/3829340.3842169},
+  doi = {10.1145/3829340.3842169},
+  booktitle = {Proceedings of the SIGGRAPH Asia 2026 Conference Papers},
+  articleno = {51},
+  numpages = {10},
+  location = {Kuala Lumpur, Malaysia},
+  series = {SA Conference Papers '26}
 }
 ```
 

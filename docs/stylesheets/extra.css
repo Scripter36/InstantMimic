@@ -71,6 +71,31 @@
 [data-md-color-scheme="slate"] .im-diagram .im-physics { fill: #4a3218; }
 [data-md-color-scheme="slate"] .im-diagram .im-refresh { fill: #1f3d2b; }
 
+/* MUSUBI exploration diagrams (docs/assets/musubi/*.svg, drawn from the
+   project page). The SVGs fall back to light colours; these tokens switch
+   them for the dark colour scheme. */
+.md-typeset .im-musubi {
+  margin: 1.5em 0 0.5em;
+}
+.im-musubi svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  font-family: var(--md-text-font-family, sans-serif);
+}
+[data-md-color-scheme="slate"] .im-musubi {
+  --im-musubi-panel: var(--md-default-fg-color--lightest);
+  --im-musubi-ink: #c4c3bf;
+  --im-musubi-strong: #eceae6;
+  --im-musubi-node: var(--md-default-bg-color);
+  --im-musubi-node-stroke: #d8d6d2;
+  --im-musubi-edge: #6d6c68;
+  --im-musubi-red: #f0695c;
+  --im-musubi-blue: #5c97f2;
+  --im-musubi-red-tint: rgba(240, 105, 92, 0.16);
+  --im-musubi-blue-tint: rgba(92, 151, 242, 0.16);
+}
+
 /* Data figures, styled like the project page's figures. Series colours are
    tokens so they can change with the colour scheme. */
 .md-typeset .im-figure {

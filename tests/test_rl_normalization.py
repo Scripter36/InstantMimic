@@ -281,3 +281,20 @@ def test_widening_a_checkpoint_carries_every_per_feature_buffer(name: str) -> No
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_running_standard_scaler_bfloat16_out_normalizes_in_float32() -> None:
+    scaler = RunningStandardScaler(4, clip_threshold=5.0, device="cpu")
+    scaler.running_mean.copy_(torch.tensor([1000.0, -500.0, 0.25, 10.0]))
+    scaler.running_variance.copy_(torch.tensor([0.01, 4.0, 0.25, 100.0]))
+    x = torch.tensor(
+        [
+            [1000.1, -498.5, 0.75, 15.0],
+            [999.8, -512.0, -10.0, 10.0],
+        ],
+        dtype=torch.float32,
+    )
+    expected = scaler(x, train=False).to(torch.bfloat16)
+    out = torch.empty_like(x, dtype=torch.bfloat16)
+    scaler(x, train=False, out=out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

@@ -15,7 +15,6 @@ from instantmimic.config.loader import load_semantic_config
 from instantmimic.hpo.run_context import split_hpo_runtime_cfg
 from instantmimic.hpo.schema import validate_task
 from instantmimic.rl.build_specs import lower_agent_build_spec
-from instantmimic.rl.models.musubi_actor_critic import MusubiUnavailableError
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -156,18 +155,15 @@ def audit(*, allow_unprepared_assets: bool = False) -> dict[str, object]:
                 ):
                     initialization.checkpoint = "runtime-checkpoint-placeholder.pt"
                     placeholders.append(name)
-                if OmegaConf.select(
-                    cfg, "env.low_level_config_autoload"
+                if (
+                    OmegaConf.select(cfg, "env.low_level_config_autoload")
+                    or OmegaConf.select(cfg, "env.command_policy_mode")
+                    == "frozen_latent"
                 ) and not OmegaConf.select(cfg, "env.low_level_checkpoint"):
                     placeholders.append(name)
                 _validate_assets(cfg, declarations=declarations, deferred=deferred)
-                try:
-                    semantic = load_semantic_config(cfg)
-                    lower_agent_build_spec(semantic)
-                except MusubiUnavailableError:
-                    # Composition and assets are checked above; execution
-                    # raises its own error for this method.
-                    pass
+                semantic = load_semantic_config(cfg)
+                lower_agent_build_spec(semantic)
         except Exception as exc:  # noqa: BLE001 - CLI reports all config failures.
             failures.append(
                 {"config": name, "error_type": type(exc).__name__, "message": str(exc)}
@@ -193,7 +189,7 @@ def audit(*, allow_unprepared_assets: bool = False) -> dict[str, object]:
             for name in sorted(deferred or ())
         ],
         "failures": failures,
-        "scope": "Hydra composition and authored assets for every configuration; semantic/build contracts for runnable methods; no simulation or checkpoint loading",
+        "scope": "Hydra composition and authored assets for every configuration; semantic and build contracts for every configuration; no simulation or checkpoint loading",
     }
 
 

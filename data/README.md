@@ -28,3 +28,13 @@ BeyondMimic uses separately prepared model and motion files described in
 data bundle. Their exact paths and preparation instructions are declared in
 `runtime-assets.json`; `validate_configs --allow-unprepared-assets` checks
 their configurations before preparation.
+
+## Locally prepared SNU LAFAN1 inputs
+
+The `snu_humanoid/lafan/` configs need LAFAN1 clips retargeted to the SNU
+skeleton: the latent policy reads `data/snu_humanoid/motions/lafan/*.bvh`, and
+the single-clip configs read the paths in `runtime-assets.json`. LAFAN1
+(Ubisoft La Forge, CC BY-NC-ND 4.0) is not included, and neither is a
+retargeting tool, so retarget the clips yourself and put them there.
+[Muscle simulation and control](../docs/guides/muscle-control.md#lafan-configs)
+lists the configs that use them.

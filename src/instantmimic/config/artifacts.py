@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from instantmimic.config.loader import load_semantic_config
 from instantmimic.config.schema import SemanticConfig
@@ -20,6 +21,32 @@ CHECKPOINT_METADATA_KEY = "_instantmimic"
 RUN_BUNDLE_DIRNAME = "run_bundle"
 RUN_BUNDLE_CONFIG = Path("config") / "train_config_resolved.yaml"
 RUN_BUNDLE_MANIFEST = "manifest.json"
+MUSCLENN_POLICY_CONTRACT_RECORD = "musclenn_policy_contract"
+_LOGGER = logging.getLogger(__name__)
+
+
+def load_run_bundle_config(bundle_config_path: str | Path) -> DictConfig:
+    """Load a run bundle's config, migrating a v0.2.0 (env schema 1) bundle.
+
+    The file on disk is left unchanged; the migration is applied in memory.
+    """
+
+    path = Path(bundle_config_path)
+    bundle = OmegaConf.load(path)
+    from instantmimic.envs.config_migration import (
+        migrate_env_schema_1_to_2,
+        needs_env_schema_migration,
+    )
+
+    if not isinstance(bundle, DictConfig) or not needs_env_schema_migration(bundle):
+        return bundle
+    migrated = migrate_env_schema_1_to_2(OmegaConf.to_container(bundle))
+    _LOGGER.warning(
+        "Run bundle %s was written by InstantMimic v0.2.0 (env schema 1); "
+        "using its env schema 2 migration.",
+        path,
+    )
+    return OmegaConf.create(migrated)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +190,7 @@ def load_artifact_semantic_record(
             "directory); its config lives there."
         )
 
-    bundle = OmegaConf.load(bundle_path)
+    bundle = load_run_bundle_config(bundle_path)
     semantic = load_semantic_config(bundle)
     resolved_seed = _manifest_resolved_seed(bundle_path.parent.parent)
     if resolved_seed is None:
@@ -197,6 +224,7 @@ __all__ = [
     "ArtifactSemanticConfig",
     "build_checkpoint_metadata",
     "clone_checkpoint_metadata",
+    "load_run_bundle_config",
     "load_artifact_semantic_config",
     "load_artifact_semantic_record",
     "run_bundle_root",

@@ -7,17 +7,18 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from instantmimic.envs.config_access import get_block
+from instantmimic.motion.loader import MotionLoopKind, MotionVelocitySource
 from instantmimic.utils.project_paths import resolve_project_path_pattern
 
 
 class MotionLoopSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
+    kind: MotionLoopKind = "auto"
     smooth: bool = False
     blend_frames: int = Field(default=30, ge=0)
     mode: Literal["tail_warp", "c1_bridge"] = "tail_warp"
-    velocity_from_first_frame: bool = True
-    velocity_extrapolate: bool = False
+    velocity_from_first_frame: bool = False
 
 
 class MotionSettings(BaseModel):
@@ -34,6 +35,7 @@ class MotionSettings(BaseModel):
     cache_mode: Literal["off", "auto", "refresh"] = "off"
     cache_directory: str = "motion_cache"
     loop: MotionLoopSettings = MotionLoopSettings()
+    velocity_source: MotionVelocitySource = "derive"
 
     @field_validator("source", mode="before")
     @classmethod
@@ -105,7 +107,16 @@ class MotionSettings(BaseModel):
             values = dict(block)
         if source is not None:
             values["source"] = source
-        return cls.model_validate(values)
+        if isinstance(values.get("loop"), Mapping):
+            values["loop"] = dict(values["loop"])
+        settings = cls.model_validate(values)
+        if settings.loop.kind == "clamp" and (
+            settings.loop.smooth or settings.loop.velocity_from_first_frame
+        ):
+            raise ValueError(
+                "env.motion.loop smoothing and seam velocity require a wrap clip"
+            )
+        return settings
 
     def resolve_sources(self) -> tuple[str, ...]:
         resolved: list[str] = []

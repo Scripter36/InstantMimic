@@ -18,6 +18,16 @@ with `+` to add one the config does not define. The
 [configuration reference](../reference/configuration/index.md) describes the main
 settings.
 
+For a schema-v2 imitation task, change the future observation count with
+`env.observations.future_reference.frames=2`. Observation groups such as
+`env.observations.root_target` accept `{}` to include the block or `false` to
+omit it. Use the original observation settings when resuming a checkpoint.
+
+v0.3.0 renamed many `env` keys, so v0.2.0 overrides may fail; v0.2.0
+checkpoints still play.
+[Configs and checkpoints from v0.2.0](../reference/configuration/index.md#configs-and-checkpoints-from-v020)
+lists the renamed keys.
+
 Each run writes to `logs/ppo/<config directory>/<start time>_ppo_custom_<config>/`:
 
 | Path | Contents |

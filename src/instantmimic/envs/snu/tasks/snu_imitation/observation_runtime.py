@@ -7,7 +7,6 @@ import mujoco
 import torch
 import warp as wp
 
-from instantmimic.envs.config_access import get_block, get_value
 from instantmimic.envs.direct_rl_env import make_stream_aligned_cuda_graph_streams
 from instantmimic.envs.snu.tasks.snu_imitation.future_observation_kernels import (
     FutureObservationKernelSpec,
@@ -110,13 +109,12 @@ class ObservationRuntimeState:
 
 
 def resolve_observation_settings(
-    cfg,
+    options,
     *,
     joint_pose_reward_mode: int,
     joint_velocity_reward_mode: int,
 ) -> ObservationSettings:
-    observations = get_block(cfg, "observations")
-    obs_joint_pose_mode = str(get_value(observations, "joint_pose", "qpos")).lower()
+    obs_joint_pose_mode = options.joint_pose
     if obs_joint_pose_mode == "match_reward":
         resolved_joint_pose_mode = int(joint_pose_reward_mode)
     else:
@@ -125,9 +123,7 @@ def resolve_observation_settings(
             allow_6d=True,
         )
 
-    obs_joint_velocity_mode = str(
-        get_value(observations, "joint_velocity", "qvel")
-    ).lower()
+    obs_joint_velocity_mode = options.joint_velocity
     if obs_joint_velocity_mode == "match_reward":
         resolved_joint_velocity_mode = int(joint_velocity_reward_mode)
     else:
@@ -137,12 +133,12 @@ def resolve_observation_settings(
     return ObservationSettings(
         joint_pose_mode=resolved_joint_pose_mode,
         joint_velocity_mode=resolved_joint_velocity_mode,
-        future_frames=int(get_value(observations, "future_frames")),
-        future_frame_step=int(get_value(observations, "future_frame_step")),
-        future_mode=str(get_value(observations, "future_mode", "phc_v6")),
-        include_root_target=bool(get_value(observations, "include_root_target", True)),
-        include_joint_state=bool(get_value(observations, "include_joint_state", True)),
-        body_source=str(get_value(observations, "body_source", "all")).lower(),
+        future_frames=options.future_frames,
+        future_frame_step=options.future_step,
+        future_mode="phc_v6" if options.future_frames > 0 else "none",
+        include_root_target=options.root_target,
+        include_joint_state=options.joint_state,
+        body_source=options.body_source,
     )
 
 
@@ -154,7 +150,8 @@ def initialize_observation_kernels(env) -> None:
         env.observation_runtime_state.kernels = (
             build_observation_kernels_for_prev_action_dim(
                 env,
-                prev_action_dim=int(env.model.nu),
+                prev_action_dim=env._observation_layout.obs_dim
+                - env._observation_layout.action_ofs,
             )
         )
     startup_profiler.log_summary(prefix="OBSERVATION_KERNELS_STARTUP_PROFILE")
@@ -939,6 +936,8 @@ def initialize_observation_state(self):
             int(get_prev_action_obs_dim())
             if callable(get_prev_action_obs_dim)
             else int(self.model.nu)
+            if self._core_observation_options.stored_action
+            else 0
         )
     with startup_profiler.phase("initialize_observation_core"):
         initialize_observation_core(self, prev_action_dim=prev_action_dim)
@@ -1020,27 +1019,25 @@ def initialize_observation_core(self, *, prev_action_dim: int) -> None:
                 int(v) for v in self.reward_body_idx.detach().cpu().tolist()
             )
             self.reward_body_idx_tuple = reward_body_idx_tuple
+        reference_body_ids = getattr(self, "_observation_reference_body_indices", None)
+        if reference_body_ids is None:
+            reference_body_ids = reward_body_idx_tuple
         root_body_idx = int(self.root_body_idx)
-        if root_body_idx in reward_body_idx_tuple:
-            self.future_pose_body_idx = self.reward_body_idx
-            future_pose_body_idx_tuple = reward_body_idx_tuple
-        else:
-            self.future_pose_body_idx = torch.cat(
-                (
-                    torch.tensor(
-                        [root_body_idx],
-                        device=self.device,
-                        dtype=self.reward_body_idx.dtype,
-                    ),
-                    self.reward_body_idx,
-                ),
-            )
-            future_pose_body_idx_tuple = (root_body_idx, *reward_body_idx_tuple)
-        self.future_pose_body_idx_tuple = tuple(
-            int(v) for v in future_pose_body_idx_tuple
+        self.future_pose_body_idx_tuple = (
+            reference_body_ids
+            if root_body_idx in reference_body_ids
+            else (root_body_idx, *reference_body_ids)
+        )
+        self.future_pose_body_idx = torch.tensor(
+            self.future_pose_body_idx_tuple,
+            device=self.device,
+            dtype=self.reward_body_idx.dtype,
         )
         body_source = self.observation_settings.body_source
-        if body_source == "all":
+        observation_body_indices = getattr(self, "_observation_body_indices", None)
+        if observation_body_indices is not None:
+            observation_body_idx_tuple = observation_body_indices
+        elif body_source == "all":
             # Every body but the passive ones (instantmimic.envs.dof_roles):
             # they have no reference and are not observed.
             passive_bodies = frozenset(self.dof_roles.passive_bodies)

@@ -16,6 +16,7 @@ from instantmimic.envs.command.rewards import (
     VELOCITY_REWARD_MODE_FORWARD_SPEED_HEADING,
     resolve_velocity_heading_reward_mode,
 )
+from instantmimic.envs.config_schema import EnvConfigSchema
 from instantmimic.envs.control_pipeline import make_direct_control_runtime_spec
 from instantmimic.envs.controls.fast_muscle.render_builder import (
     strip_render_muscle_artifacts,
@@ -36,10 +37,20 @@ from instantmimic.envs.snu.tasks.snu_imitation.snu_imitation_env import SNUImita
 from instantmimic.envs.tracking.metrics import get_heading_frame
 from instantmimic.utils.project_paths import resolve_project_path
 
+from .observation_config import FAMILY, resolve_command_observations
+
 _LOGGER = logging.getLogger(__name__)
 
 
 class SNUCommandEnv(SNUImitationEnv):
+    env_config_schema = EnvConfigSchema(FAMILY, 2)
+
+    def _resolve_writer_options(self, cfg):
+        writer, self._append_prior_to_policy_observation = resolve_command_observations(
+            cfg
+        )
+        return writer
+
     _COMMAND_REWARD_COLORS = {
         "alive_reward": (241, 196, 15),
         "upright_reward": (46, 204, 113),
@@ -52,6 +63,14 @@ class SNUCommandEnv(SNUImitationEnv):
         "stall_penalty": (231, 76, 60),
         "total_reward": (236, 240, 241),
     }
+
+    def _load_motion_reference_data(self, **kwargs) -> None:
+        super()._load_motion_reference_data(**kwargs)
+        recipe = self._producer_observation_recipe
+        if recipe is not None:
+            self._observation_body_indices, self._observation_reference_body_indices = (
+                recipe.resolve_bodies(self)
+            )
 
     def _resolve_motion_settings(self, cfg: SNUCommandEnvCfg) -> MotionSettings:
         source = cfg_nested_get(cfg, "motion", "source", default=None)
@@ -72,11 +91,14 @@ class SNUCommandEnv(SNUImitationEnv):
     def __init__(
         self, cfg: SNUCommandEnvCfg, render_mode: str | None = None, **kwargs
     ) -> None:
+        self.env_config_schema.validate(cfg)
         if not getattr(cfg, "low_level_checkpoint", None):
             raise ValueError(
                 "env.low_level_checkpoint must be set for command environments."
             )
-        apply_low_level_checkpoint_runtime_config(cfg)
+        self._producer_observation_recipe = apply_low_level_checkpoint_runtime_config(
+            cfg
+        )
         render_runtime.initialize_render_state(self, cfg)
         super().__init__(cfg, render_mode=render_mode, **kwargs)
         reward_settings = getattr(self, "reward_settings", None)
@@ -133,8 +155,6 @@ class SNUCommandEnv(SNUImitationEnv):
         self._sample_commands(
             torch.ones(self.num_envs, device=self.device, dtype=torch.bool)
         )
-        low_level_state = self.latent_low_level_state
-        self.actions = low_level_state.environment_action_buffer
         self._init_command_reward_debug_buffers()
 
     def _get_latent_command_runtime(self) -> LatentCommandRuntime:
@@ -402,7 +422,6 @@ class SNUCommandEnv(SNUImitationEnv):
             )
         low_level_runtime.capture_previous_latent_action(self)
         low_level_runtime.apply_latent_action(self, actions)
-        self.ref_frame_idx += 1
 
     def _get_observations(self, out_obs: torch.Tensor | None = None) -> dict:
         return self._get_latent_command_runtime().get_observations(out_obs=out_obs)

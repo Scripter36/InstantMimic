@@ -12,6 +12,21 @@ _CHECKPOINT_TIME_METRIC = "Trainer / Checkpoint time (s)"
 
 EVAL_METRIC_STATISTICS = frozenset({"mean", "rate", "last", "count", "flag", "step"})
 
+# Adaptive MUSUBI torque-scale update metrics, present only on updates that
+# collected them (logging iterations).
+_ADAPTIVE_TORQUE_SCALE_METRICS = (
+    ("update_count", "Update count"),
+    ("sampled_state_count", "Sampled states"),
+    ("current_mean", "Current mean"),
+    ("current_min", "Current min"),
+    ("current_max", "Current max"),
+    ("target_to_current_ratio_mean", "Target-current ratio mean"),
+    ("target_to_current_ratio_max", "Target-current ratio max"),
+    ("applied_ratio_mean", "Applied ratio mean"),
+    ("applied_ratio_max", "Applied ratio max"),
+    ("percentile_mean", "Percentile mean"),
+    ("valid_state_fraction", "Valid state fraction"),
+)
 _ROLLOUT_RESULT_METRIC_STATISTICS = {
     "valid_rate": "rate",
     "success_rate": "rate",
@@ -320,6 +335,11 @@ def build_training_iteration_scalars(
                 "musclenn_buffer_size"
             ]
             step_scalars.update(_musclenn_update_diagnostic_scalars(last_losses))
+        if "adaptive_torque_scale_update_count" in last_losses:
+            for key, label in _ADAPTIVE_TORQUE_SCALE_METRICS:
+                value = last_losses[f"adaptive_torque_scale_{key}"]
+                step_scalars[f"Adaptive torque scale / {label}"] = value
+                frame_scalars[f"Adaptive torque scale / {label} (frames)"] = value
 
         # Same metrics with frames as x-axis
         frame_scalars["Loss / Policy loss (frames)"] = last_losses["policy"]

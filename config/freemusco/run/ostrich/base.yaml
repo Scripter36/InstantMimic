@@ -19,7 +19,8 @@ env:
   root_yaw_joint_name: root_rot_z
   forward_velocity_sensor_name: torso_subtreelinvel
   supports_dynamic_target_forward_velocity: true
-  qpos_observation_skip: first
+  observations:
+    qpos_skip: first
   torso_tilt_source: root_tilt_xy
   termination_torso_tilt_mode: xy_norm
   target_forward_velocity: 4.5

@@ -62,9 +62,6 @@ def build_ppo_agent_from_spec(
     extra_kwargs: Mapping[str, Any] | None = None,
 ) -> Any:
     """Build PPO from an already validated schema-v1 construction plan."""
-    from instantmimic.rl.models.musubi_actor_critic import reject_unavailable_network
-
-    reject_unavailable_network(network_cls)
     if not isinstance(spec, PPOAgentBuildSpec):
         raise TypeError("spec must be a PPOAgentBuildSpec")
     kwargs: dict[str, Any] = dict(spec.constructor_kwargs)
@@ -100,6 +97,14 @@ def build_ppo_agent_from_spec(
                     f"execution network kwarg {key!r} conflicts with semantic value"
                 )
             resolved_network_kwargs[key] = value
+    is_musubi = runtime_spec is not None and runtime_spec.action_mode == "musubi"
+    latent_musubi = is_musubi and bool((spec.latent_prior or {}).get("enabled"))
+    if latent_musubi and resolved_network_cls is None:
+        from instantmimic.rl.models.latent_prior_musubi import (
+            LatentPriorMusubiActorCritic,
+        )
+
+        resolved_network_cls = LatentPriorMusubiActorCritic
     resolved_network_cls, latent_kwargs = resolve_latent_prior_network_build_spec(
         runtime_spec=runtime_spec,
         network_cls=resolved_network_cls,
@@ -128,10 +133,32 @@ def build_ppo_agent_from_spec(
                 "clamp_mean_max": float(runtime_spec.clamp_mean_max),
             }
         )
+    if is_musubi:
+        from instantmimic.rl.models.musubi_actor_critic import MusubiActorCritic
+
+        if runtime_spec.muscle_dynamics_spec is None:
+            raise ValueError("MUSUBI requires an environment muscle actor spec")
+        if runtime_spec.substep_replay_payload_kind != "torque":
+            raise ValueError("MUSUBI requires the torque replay contract")
+        if act_dim != runtime_spec.policy_action_dim:
+            raise ValueError("MUSUBI environment and PPO action dimensions disagree")
+        if resolved_network_cls is None:
+            resolved_network_cls = MusubiActorCritic
+        elif not issubclass(resolved_network_cls, MusubiActorCritic):
+            raise ValueError("MUSUBI requires a MUSUBI PPO actor")
+        resolved_network_kwargs["muscle_dynamics_spec"] = (
+            runtime_spec.muscle_dynamics_spec
+        )
     if resolved_network_cls is not None:
         kwargs["network_cls"] = resolved_network_cls
     if resolved_network_kwargs:
         kwargs["network_kwargs"] = resolved_network_kwargs
+    if latent_musubi:
+        from .latent_prior import LatentPriorPPOAgent
+        from .latent_prior_musubi import LatentPriorMusubiPPOAgent
+
+        if agent_cls in (None, PPOAgent, LatentPriorPPOAgent):
+            agent_cls = LatentPriorMusubiPPOAgent
     agent_type = PPOAgent if agent_cls is None else agent_cls
     if extra_kwargs:
         _merge_agent_kwargs_checked(

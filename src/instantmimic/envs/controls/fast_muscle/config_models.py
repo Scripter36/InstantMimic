@@ -15,9 +15,13 @@ from pydantic import (
     model_validator,
 )
 
-from instantmimic.envs.config_access import get_block, get_value
+from instantmimic.envs.config_access import get_block
 
-type ActionType = Literal["ctrl", "activation", "torque", "mass", "mujoco_activation"]
+from .observation_schema import choice, config_error, option
+
+type ActionType = Literal[
+    "ctrl", "activation", "torque", "mass", "mujoco_activation", "musubi"
+]
 type ScaleValue = Literal["auto"] | float | tuple[float, ...]
 
 
@@ -166,15 +170,74 @@ class MujocoActivationActionSettings(_ActionSettings):
     type: Literal["mujoco_activation"]
 
 
+class DirectActivationSettings(_SettingsModel):
+    """A decoder supplies activations directly, which the environment clamps."""
+
+    function: Literal["identity"] = "identity"
+    clamp_in_env: Literal[True] = True
+
+
 class ActivationActionSettings(_ActionSettings):
     """The policy outputs one excitation per muscle; the environment clamps it to [0, 1]."""
 
     type: Literal["activation"]
+    activation: DirectActivationSettings = DirectActivationSettings()
 
 
 class TorqueActionSettings(_ScaledActionSettings):
     type: Literal["torque"]
     bounds: TorqueBoundsSettings = TorqueBoundsSettings()
+
+
+class MusubiActivationSettings(_SettingsModel):
+    function: Literal["clamp", "sigmoid", "identity"] = "clamp"
+    bias: float = Field(default=0.0, allow_inf_nan=False)
+    sigmoid_gain: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    clamp_in_env: bool = True
+
+
+class AdaptiveScaleSettings(_SettingsModel):
+    enabled: bool = False
+    percentile: float = Field(default=95.0, gt=0.0, le=100.0)
+    margin: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    ema_alpha: float = Field(default=0.2, gt=0.0, le=1.0)
+    sample_count: int = Field(default=4096, gt=0)
+    batch_size: int = Field(default=512, gt=0)
+    warmup_updates: int = Field(default=5, ge=0)
+    update_interval: int = Field(default=1, gt=0)
+    min_scale: float = Field(default=1.0e-3, ge=1.0e-6, allow_inf_nan=False)
+    update_ratio: tuple[float, float] = (0.98, 1.02)
+
+    @field_validator("update_ratio", mode="before")
+    @classmethod
+    def _validate_update_ratio(cls, value: object) -> tuple[float, float]:
+        return _ordered_pair(
+            value,
+            field_name="action.adaptive_scale.update_ratio",
+            strictly_positive=True,
+        )
+
+
+class MusubiBoundsSettings(TorqueBoundsSettings):
+    actor_clip: bool = False
+
+
+class MusubiActionSettings(_ScaledActionSettings):
+    type: Literal["musubi"]
+    bounds: MusubiBoundsSettings = MusubiBoundsSettings()
+    activation: MusubiActivationSettings = MusubiActivationSettings()
+    adaptive_scale: AdaptiveScaleSettings = AdaptiveScaleSettings()
+    state_dependent_scale: bool = False
+
+    @model_validator(mode="after")
+    def _validate_scale_modes(self) -> Self:
+        if self.state_dependent_scale and self.adaptive_scale.enabled:
+            raise ValueError(
+                "MUSUBI state-dependent and adaptive scales are mutually exclusive"
+            )
+        if self.state_dependent_scale and not self.bounds.actor_clip:
+            raise ValueError("MUSUBI state-dependent scale requires bounds.actor_clip")
+        return self
 
 
 class StablePDSettings(_SettingsModel):
@@ -236,6 +299,7 @@ type ActionConfig = Annotated[
     CtrlActionSettings
     | ActivationActionSettings
     | TorqueActionSettings
+    | MusubiActionSettings
     | MassActionSettings
     | MujocoActivationActionSettings,
     Field(discriminator="type"),
@@ -250,10 +314,6 @@ class ActionSettings:
     @classmethod
     def from_env_cfg(cls, cfg: Any) -> ActionConfig:
         action = get_block(cfg, "action")
-        if get_value(action, "type", None) == "musubi":
-            from instantmimic.rl.models.musubi_actor_critic import raise_unavailable
-
-            raise_unavailable()
         if not isinstance(action, Mapping):
             try:
                 action = vars(action)
@@ -288,6 +348,7 @@ def set_runtime_observation_space(cfg: Any, observation_space: int) -> None:
 
 class PassiveForceSettings(_SettingsModel):
     env: bool = True
+    actor: bool = False
     type: Literal["exponential", "mujoco"] = "exponential"
     k_pe: float = Field(default=5.5, gt=0.0)
     e_mo: float = Field(default=0.3, gt=0.0)
@@ -446,19 +507,57 @@ class ActivationVisualizationSettings(_SettingsModel):
 
 
 class FastMuscleObservationSettings(_SettingsModel):
-    previous_action: Literal["action"] | None = "action"
+    previous_action: Literal["action", "activation_state"] | None = "action"
+    actor_context: bool | None = None
     applied_torque: bool = False
     muscle_geometry: bool = Field(default=True, strict=True)
 
     @classmethod
-    def from_env_cfg(cls, cfg: Any) -> FastMuscleObservationSettings:
-        observations = get_block(cfg, "observations", required=False) or {}
-        values = {
-            "previous_action": get_value(observations, "previous_action", "action"),
-            "applied_torque": get_value(observations, "applied_torque", False),
-            "muscle_geometry": get_value(observations, "muscle_geometry", True),
-        }
-        return cls.model_validate(values)
+    def from_observations(
+        cls,
+        block: Mapping[str, Any],
+        *,
+        family: str,
+        path: str = "observations",
+        fixed_previous_action: bool = False,
+    ) -> FastMuscleObservationSettings:
+        previous = option(
+            block,
+            family,
+            "previous_action",
+            default=True,
+            members=("source",),
+            path=path,
+        )
+        if previous is None and fixed_previous_action:
+            raise config_error(
+                family, f"{path}.previous_action", "cannot omit the fixed action block"
+            )
+        source = None
+        if previous is not None:
+            source = choice(
+                family,
+                f"{path}.previous_action.source",
+                previous.get("source", "action"),
+                ("action", "stored")
+                if fixed_previous_action
+                else ("action", "activation_state"),
+            )
+        actor_context = option(block, family, "actor_context", default=False, path=path)
+        return cls(
+            previous_action=None if source == "stored" else source,
+            actor_context=actor_context is not None
+            if "actor_context" in block
+            else None,
+            applied_torque=option(
+                block, family, "applied_torque", default=False, path=path
+            )
+            is not None,
+            muscle_geometry=option(
+                block, family, "muscle_geometry", default=True, path=path
+            )
+            is not None,
+        )
 
 
 __all__ = (

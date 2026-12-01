@@ -14,8 +14,23 @@ import torch.nn as nn
 import warp as wp
 
 from instantmimic.muscle.parsing.mjcf import load_pickle_cache, mjcf_cache_dir
+from instantmimic.utils.policy_mean_contract import register_policy_mean_methods
 from instantmimic.utils.startup_profiler import startup_nvtx_wrapped
+from instantmimic.utils.torch_warp_capture import warp_stream_from_torch
 
+from .lbs_fused_env import (
+    FUSED_ENV_BLOCK_DIM,
+    FUSED_ENV_MAX_APPLY_SEGMENTS,
+    FUSED_ENV_MAX_BODIES,
+    FUSED_ENV_MAX_MUSCLES,
+    build_fused_env_metadata,
+    build_packed_bounds_csr,
+    make_lbs_activation_grad_fused_env_fixed1_kernel,
+    make_lbs_cached_force_fused_env_fixed1_kernel,
+    make_lbs_full_force_fused_env_fixed1_kernel,
+    make_lbs_precompute_force_cache_fused_env_fixed1_kernel,
+    make_lbs_torque_bounds_fused_env_fixed1_kernel,
+)
 from .muscle_dynamics_kernels import (
     NATIVE_TILE_MAX_BODIES,
     _accumulate_activation_grad_direct_from_body_adjoint_kernel,
@@ -28,11 +43,9 @@ from .muscle_dynamics_kernels import (
     _apply_muscle_force_velocity_to_unit_force_kernel,
     _compute_force_magnitudes_contiguous_waypoints_kernel,
     _compute_force_magnitudes_from_waypoints_kernel,
-    _compute_lbs_body_adjoint_kernel,
     _compute_lbs_fixed1_unit_force_from_geometry_kernel,
     _compute_lbs_fixed2_unit_force_from_geometry_kernel,
     _compute_lbs_segment_length_pair_partials_kernel,
-    _compute_lbs_torque_bounds_tile_partials_kernel,
     _compute_muscle_dynamics_activation_grad_sparse_kernel,
     _compute_muscle_dynamics_contribution_kernel,
     _compute_muscle_dynamics_contribution_lbs_sparse_kernel,
@@ -43,7 +56,6 @@ from .muscle_dynamics_kernels import (
     _precompute_lbs_fixed1_force_magnitude_cache_kernel,
     _precompute_lbs_fixed2_force_magnitude_cache_kernel,
     _reduce_activation_interval_bounds_kernel,
-    _reduce_lbs_body_wrench_event_partials_kernel,
     _reduce_lbs_torque_bounds_chunk_partials_kernel,
     _reduce_lbs_torque_chunk_partials_kernel,
     _select_activation_interval_bounds_kernel,
@@ -51,10 +63,10 @@ from .muscle_dynamics_kernels import (
     _transform_lbs_waypoints_from_torch_kernel,
     _transform_waypoints_from_torch_kernel,
     make_accumulate_body_wrench_direct_from_activation_kernel,
-    make_accumulate_lbs_activation_grad_fixed1_direct_start_from_body_adjoint_kernel,
-    make_accumulate_lbs_activation_grad_fixed1_direct_start_from_body_adjoint_multi_root_kernel,
-    make_accumulate_lbs_activation_grad_fixed2_direct_start_from_body_adjoint_kernel,
-    make_accumulate_lbs_activation_grad_fixed2_direct_start_from_body_adjoint_multi_root_kernel,
+    make_accumulate_lbs_activation_grad_fixed1_direct_muscle_from_body_adjoint_kernel,
+    make_accumulate_lbs_activation_grad_fixed1_direct_muscle_from_body_adjoint_multi_root_kernel,
+    make_accumulate_lbs_activation_grad_fixed2_direct_muscle_from_body_adjoint_kernel,
+    make_accumulate_lbs_activation_grad_fixed2_direct_muscle_from_body_adjoint_multi_root_kernel,
     make_accumulate_lbs_activation_grad_fixed2_start_from_body_adjoint_kernel,
     make_accumulate_lbs_body_wrench_from_activation_kernel,
     make_accumulate_lbs_body_wrench_native_tile_cached_force_fixed1_kernel,
@@ -68,6 +80,7 @@ from .muscle_dynamics_kernels import (
     make_lbs_force_by_muscle_from_length_precomputed_kernel,
     make_lbs_force_by_muscle_from_pair_partials_precomputed_kernel,
     make_lbs_segment_length_group_partials_kernel,
+    make_lbs_torque_bounds_tile_partials_kernel,
     make_lbs_torque_waypoint_force_active_attach_pair_vec4_native_partials_kernel,
     make_lbs_waypoint_force_from_force_kernel,
     make_muscle_dynamics_from_activation_sparse_kernel,
@@ -121,6 +134,8 @@ from .waypoint_wrap import (
 )
 from .wrench_projection import (
     build_wrench_projection_topology,
+    launch_compute_lbs_body_adjoint,
+    launch_project_body_wrench_partials_to_torque,
     launch_project_body_wrench_to_torque,
 )
 
@@ -281,6 +296,17 @@ def _load_layer_lbs_metadata_cache(key: str | None) -> dict[str, object] | None:
     return None
 
 
+def _share_warp_kernels(values: Any, memo: dict[int, Any]) -> None:
+    """Make a deep copy reuse every Warp kernel found in ``values``."""
+    for value in values:
+        if isinstance(value, wp.Kernel):
+            memo[id(value)] = value
+        elif isinstance(value, (tuple, list)):
+            _share_warp_kernels(value, memo)
+        elif isinstance(value, dict):
+            _share_warp_kernels(value.values(), memo)
+
+
 class _WaypointGeometry(NamedTuple):
     unit_force_magnitude: torch.Tensor
     passive_force_magnitude: torch.Tensor | None
@@ -335,8 +361,8 @@ class _WarpMuscleDynamicsFromActivation(torch.autograd.Function):
         if getattr(layer, "_uses_native_body_wrench_projection", False) and not getattr(
             layer, "muscle_force_velocity_enabled", False
         ):
-            transformed_waypoints = raw_context.new_empty(0)
-            unit_force_magnitude = raw_context.new_empty(0)
+            transformed_waypoints = layer._empty_placeholder(raw_context.device)
+            unit_force_magnitude = transformed_waypoints
         ctx.save_for_backward(
             raw_context,
             transformed_waypoints,
@@ -469,14 +495,37 @@ class MuscleDynamicsLayer(nn.Module):
         register_warp_op_layer(clone)
         return clone
 
+    _PER_INSTANCE_CACHES = frozenset(
+        (
+            "_waypoint_wrap_states",
+            "_warp_geometry_workspace",
+            "_warp_torque_jacobian_workspace",
+            "_warp_torque_bounds_workspace",
+            "_empty_placeholders",
+            "_wrench_projection_topologies",
+            "_fused_env_metadata_cache",
+        )
+    )
+
     def __deepcopy__(self, memo: dict[int, Any]) -> MuscleDynamicsLayer:
-        """Deep copy with its own dispatcher handle."""
+        """Deep copy with its own dispatcher handle and runtime caches."""
         clone = type(self).__new__(type(self))
         memo[id(self)] = clone
+        # Specialized Warp kernels are immutable compiled code whose loaded
+        # modules hold native handles that cannot be pickled; the copy shares
+        # them and copies every tensor.
+        _share_warp_kernels(self.__dict__.values(), memo)
+        # Per-batch workspaces and device metadata hold Warp views of this
+        # layer's storage. The copy starts with its own, built as after .to().
+        state = {
+            name: {} if name in self._PER_INSTANCE_CACHES else value
+            for name, value in self.__dict__.items()
+        }
         # Copy the whole instance dict at once so parameters, buffers, modules
         # and their registry dicts stay mutually consistent, as in the default
         # pickling-based deep copy.
-        clone.__dict__.update(copy.deepcopy(self.__dict__, memo))
+        clone.__dict__.update(copy.deepcopy(state, memo))
+        clone._rebuild_device_metadata_caches()
         register_warp_op_layer(clone)
         return clone
 
@@ -951,6 +1000,23 @@ class MuscleDynamicsLayer(nn.Module):
         self._lbs_native_full_force_velocity_factory_args = None
         self._lbs_native_body_wrench_cached_force_kernel = None
         self._lbs_native_body_wrench_direct_force_kernel = None
+        self._lbs_fused_env_cached_force_kernel = None
+        self._lbs_fused_env_cached_force_passive_kernel = None
+        self._lbs_fused_env_direct_force_kernel = None
+        self._lbs_fused_env_full_force_kernels = None
+        self._lbs_fused_env_activation_grad_kernel = None
+        self._lbs_fused_env_precompute_cache_kernels = None
+        self._lbs_fused_env_torque_bounds_kernel = None
+        self.register_buffer(
+            "_lbs_fused_bounds_entry_offsets",
+            torch.zeros(0, dtype=torch.int32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_lbs_fused_bounds_entry_packed",
+            torch.zeros(0, dtype=torch.int32),
+            persistent=False,
+        )
         self.lbs_native_body_wrench_compiled_muscle_cap = 0
         self.lbs_native_body_wrench_compiled_waypoint_cap = 0
         self.lbs_native_body_wrench_compiled_body_cap = 0
@@ -2103,6 +2169,127 @@ class MuscleDynamicsLayer(nn.Module):
                 direct_force=True,
                 wrapped=bool(self._waypoint_wrapping.count),
             )
+            if (
+                self.lbs_native_waypoint_attachment_arity == 1
+                and self._waypoint_wrapping.count == 0
+                and not self.muscle_force_velocity_enabled
+                and self.body_count <= FUSED_ENV_MAX_BODIES
+                and 0
+                < int(self.apply_segment_muscle_idx_i32.numel())
+                <= FUSED_ENV_MAX_APPLY_SEGMENTS
+                and self.muscle_count <= FUSED_ENV_MAX_MUSCLES
+            ):
+                active_model_tuple = tuple(
+                    float(self._muscle_active_force_model_params_wp[i])
+                    for i in range(3)
+                )
+                apply_seg_cap = int(self.apply_segment_muscle_idx_i32.numel())
+                self._lbs_fused_env_cached_force_kernel = (
+                    make_lbs_cached_force_fused_env_fixed1_kernel(
+                        direct_force=False,
+                        include_passive_force=False,
+                        body_cap=self.body_count,
+                        apply_seg_cap=apply_seg_cap,
+                    )
+                )
+                self._lbs_fused_env_cached_force_passive_kernel = (
+                    make_lbs_cached_force_fused_env_fixed1_kernel(
+                        direct_force=False,
+                        include_passive_force=True,
+                        body_cap=self.body_count,
+                        apply_seg_cap=apply_seg_cap,
+                    )
+                )
+                self._lbs_fused_env_direct_force_kernel = (
+                    make_lbs_cached_force_fused_env_fixed1_kernel(
+                        direct_force=True,
+                        include_passive_force=False,
+                        body_cap=self.body_count,
+                        apply_seg_cap=apply_seg_cap,
+                    )
+                )
+                self._lbs_fused_env_full_force_kernels = (
+                    make_lbs_full_force_fused_env_fixed1_kernel(
+                        include_passive_force=False,
+                        passive_force_model_id=self.muscle_passive_force_model_id,
+                        passive_force_param0=self.muscle_passive_force_param0,
+                        passive_force_param1=self.muscle_passive_force_param1,
+                        active_force_model=active_model_tuple,
+                        body_cap=self.body_count,
+                        apply_seg_cap=apply_seg_cap,
+                        muscle_cap=self.muscle_count,
+                    ),
+                    make_lbs_full_force_fused_env_fixed1_kernel(
+                        include_passive_force=True,
+                        passive_force_model_id=self.muscle_passive_force_model_id,
+                        passive_force_param0=self.muscle_passive_force_param0,
+                        passive_force_param1=self.muscle_passive_force_param1,
+                        active_force_model=active_model_tuple,
+                        body_cap=self.body_count,
+                        apply_seg_cap=apply_seg_cap,
+                        muscle_cap=self.muscle_count,
+                    ),
+                )
+                self._lbs_fused_env_activation_grad_kernel = (
+                    make_lbs_activation_grad_fused_env_fixed1_kernel(
+                        body_cap=self.body_count,
+                    )
+                )
+                self._lbs_fused_env_precompute_cache_kernels = (
+                    make_lbs_precompute_force_cache_fused_env_fixed1_kernel(
+                        include_passive_force=False,
+                        passive_force_model_id=self.muscle_passive_force_model_id,
+                        passive_force_param0=self.muscle_passive_force_param0,
+                        passive_force_param1=self.muscle_passive_force_param1,
+                        active_force_model=active_model_tuple,
+                        body_cap=self.body_count,
+                    ),
+                    make_lbs_precompute_force_cache_fused_env_fixed1_kernel(
+                        include_passive_force=True,
+                        passive_force_model_id=self.muscle_passive_force_model_id,
+                        passive_force_param0=self.muscle_passive_force_param0,
+                        passive_force_param1=self.muscle_passive_force_param1,
+                        active_force_model=active_model_tuple,
+                        body_cap=self.body_count,
+                    ),
+                )
+                packed_bounds = (
+                    build_packed_bounds_csr(
+                        torque_active_entry_offsets=self.torque_active_entry_offsets,
+                        torque_active_segment_idx=self.torque_active_segment_idx,
+                        torque_active_muscle_idx=self.torque_active_muscle_idx,
+                        torque_active_start_coeff=self.torque_active_start_coeff,
+                        torque_active_end_coeff=self.torque_active_end_coeff,
+                        torque_dim=self.torque_dim,
+                    )
+                    if (
+                        not self.uses_lbs_waypoint_attachments
+                        and bool(
+                            torch.equal(
+                                self.segment_start_root_body_idx_i32,
+                                self.segment_end_root_body_idx_i32,
+                            )
+                        )
+                    )
+                    else None
+                )
+                if packed_bounds is not None:
+                    self._lbs_fused_bounds_entry_offsets = packed_bounds[0].to(
+                        device=self.muscle_params.device
+                    )
+                    self._lbs_fused_bounds_entry_packed = packed_bounds[1].to(
+                        device=self.muscle_params.device
+                    )
+                    self._lbs_fused_env_torque_bounds_kernel = (
+                        make_lbs_torque_bounds_fused_env_fixed1_kernel(
+                            active_force_model=active_model_tuple,
+                            body_cap=self.body_count,
+                            apply_seg_cap=apply_seg_cap,
+                            muscle_cap=self.muscle_count,
+                        )
+                    )
+                else:
+                    self._lbs_fused_env_torque_bounds_kernel = None
         point_source = [0]
         if self._waypoint_wrapping.count:
             offsets = self.all_muscle_segment_offsets.detach().cpu().tolist()
@@ -2358,6 +2545,12 @@ class MuscleDynamicsLayer(nn.Module):
             persistent=False,
         )
         self.lbs_bounds_chunk_count = int(lbs_bounds_chunk_torque_idx.numel())
+        # Register the specialized kernel before any launch loads the tiled module.
+        self._lbs_torque_bounds_tile_kernel = (
+            make_lbs_torque_bounds_tile_partials_kernel(self.lbs_single_root_body_idx)
+            if self.lbs_bounds_chunk_count
+            else None
+        )
         _record_init_phase("lbs_static_gpu_buffers")
         active_torque_indices = output.active_torque_indices
         if active_torque_indices is not None:
@@ -2401,6 +2594,8 @@ class MuscleDynamicsLayer(nn.Module):
             tuple[str, int], dict[str, torch.Tensor]
         ] = {}
         self._wrench_projection_topologies = {}
+        self._fused_env_metadata_cache = {}
+        self._empty_placeholders: dict[str, torch.Tensor] = {}
         if self._uses_attachment_projection:
             projection_device = str(self.body_parentid.device)
             self._wrench_projection_topologies[projection_device] = (
@@ -2411,6 +2606,13 @@ class MuscleDynamicsLayer(nn.Module):
                     projection_device,
                 )
             )
+            if (
+                self.body_parentid.device.type == "cuda"
+                and self._lbs_fused_env_cached_force_kernel is not None
+            ):
+                self._fused_env_metadata_cache[projection_device] = (
+                    self._build_fused_env_metadata_for_device(projection_device)
+                )
         _record_init_phase("final_setup")
         for name, seconds in init_profile_records:
             _LOG.info(
@@ -2429,21 +2631,26 @@ class MuscleDynamicsLayer(nn.Module):
         segment_plus_muscle = bool(self.lbs_segment_start_is_segment_plus_muscle)
         if self.lbs_single_root_body_idx >= 0:
             factory = (
-                make_accumulate_lbs_activation_grad_fixed1_direct_start_from_body_adjoint_kernel
+                make_accumulate_lbs_activation_grad_fixed1_direct_muscle_from_body_adjoint_kernel
                 if fixed1
-                else make_accumulate_lbs_activation_grad_fixed2_direct_start_from_body_adjoint_kernel
+                else make_accumulate_lbs_activation_grad_fixed2_direct_muscle_from_body_adjoint_kernel
             )
             return factory(int(self.lbs_single_root_body_idx), segment_plus_muscle)
         factory = (
-            make_accumulate_lbs_activation_grad_fixed1_direct_start_from_body_adjoint_multi_root_kernel
+            make_accumulate_lbs_activation_grad_fixed1_direct_muscle_from_body_adjoint_multi_root_kernel
             if fixed1
-            else make_accumulate_lbs_activation_grad_fixed2_direct_start_from_body_adjoint_multi_root_kernel
+            else make_accumulate_lbs_activation_grad_fixed2_direct_muscle_from_body_adjoint_multi_root_kernel
         )
         return factory(segment_plus_muscle)
 
     def _apply(self, fn, recurse: bool = True):
         result = super()._apply(fn, recurse=recurse)
         self._waypoint_wrap_states.clear()
+        self._rebuild_device_metadata_caches()
+        return result
+
+    def _rebuild_device_metadata_caches(self) -> None:
+        """Rebuild device metadata so no graph capture has to build it."""
         cache = self.__dict__.get("_wrench_projection_topologies")
         if cache is not None:
             cache.clear()
@@ -2455,7 +2662,16 @@ class MuscleDynamicsLayer(nn.Module):
                     self.body_count,
                     device,
                 )
-        return result
+        meta_cache = self.__dict__.get("_fused_env_metadata_cache")
+        if meta_cache is not None:
+            meta_cache.clear()
+            if (
+                self._uses_attachment_projection
+                and self.body_parentid.device.type == "cuda"
+                and self._lbs_fused_env_cached_force_kernel is not None
+            ):
+                device = str(self.body_parentid.device)
+                meta_cache[device] = self._build_fused_env_metadata_for_device(device)
 
     @staticmethod
     def _build_dof_subtree_mask(
@@ -2866,6 +3082,7 @@ class MuscleDynamicsLayer(nn.Module):
         raw_context: torch.Tensor | None,
         *,
         include_passive_force: bool | None = None,
+        clamp_activation: bool = True,
         lbs_unit_force_magnitude: torch.Tensor | None = None,
         lbs_passive_force_magnitude: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -2873,6 +3090,7 @@ class MuscleDynamicsLayer(nn.Module):
             activation.float(),
             raw_context,
             include_passive_force=include_passive_force,
+            clamp_activation=clamp_activation,
             lbs_unit_force_magnitude=lbs_unit_force_magnitude,
             lbs_passive_force_magnitude=lbs_passive_force_magnitude,
         )
@@ -3283,6 +3501,7 @@ class MuscleDynamicsLayer(nn.Module):
         raw_context: torch.Tensor | None,
         *,
         include_passive_force: bool | None = None,
+        clamp_activation: bool = True,
         lbs_unit_force_magnitude: torch.Tensor | None = None,
         lbs_passive_force_magnitude: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -3308,7 +3527,8 @@ class MuscleDynamicsLayer(nn.Module):
             if include_passive_force is None
             else bool(include_passive_force)
         )
-        activation = activation.clamp(0.0, 1.0)
+        if clamp_activation:
+            activation = activation.clamp(0.0, 1.0)
         raw_context = raw_context.float()
         if self._can_use_warp_muscle_dynamics_forward(raw_context):
             if lbs_unit_force_magnitude is not None:
@@ -3481,7 +3701,10 @@ class MuscleDynamicsLayer(nn.Module):
             if (
                 self._uses_attachment_projection
                 and self.lbs_forward_reduction == "partial"
-                and self.lbs_waypoint_attachment_fixed2
+                and (
+                    self.lbs_waypoint_attachment_fixed2
+                    or self.lbs_bounds_chunk_count > 0
+                )
                 and "xquat_normalized" not in workspace
             ):
                 workspace["xquat_normalized"] = torch.empty(
@@ -3644,7 +3867,7 @@ class MuscleDynamicsLayer(nn.Module):
         if (
             self._uses_attachment_projection
             and self.lbs_forward_reduction == "partial"
-            and self.lbs_waypoint_attachment_fixed2
+            and (self.lbs_waypoint_attachment_fixed2 or self.lbs_bounds_chunk_count > 0)
         ):
             workspace["xquat_normalized"] = torch.empty(
                 batch_size,
@@ -3823,6 +4046,307 @@ class MuscleDynamicsLayer(nn.Module):
             )
         return cache[key]
 
+    def _build_fused_env_metadata_for_device(self, device: str):
+        return build_fused_env_metadata(
+            dof_bodyid=self.dof_bodyid,
+            body_parentid=self.body_parentid,
+            all_muscle_segment_offsets=self.all_muscle_segment_offsets,
+            apply_muscle_segment_offsets=self.apply_muscle_segment_offsets,
+            apply_segment_muscle_idx=self.apply_segment_muscle_idx_i32,
+            apply_segment_start_idx=self.apply_segment_start_idx_i32,
+            apply_segment_end_idx=self.apply_segment_end_idx_i32,
+            waypoint_attachment_body2=self.lbs_waypoint_attachment_body2,
+            waypoint_attachment_local_weight0=self.lbs_waypoint_attachment_local_weight0,
+            body_count=self.body_count,
+            muscle_count=self.muscle_count,
+            root_dof_count=int(self.root_dof_count),
+            torque_dim=int(self.torque_dim),
+            all_segment_start_is_segment_plus_muscle=bool(
+                self.all_segment_start_is_segment_plus_muscle
+            ),
+            device=device,
+        )
+
+    def _fused_env_metadata(self, device: str):
+        """Return device-resident metadata for single-CTA fused LBS kernels."""
+        cache = self.__dict__.setdefault("_fused_env_metadata_cache", {})
+        key = str(device)
+        if key not in cache:
+            if (
+                torch.device(key).type != "cuda"
+                or self.body_count > FUSED_ENV_MAX_BODIES
+                or int(self.apply_segment_muscle_idx_i32.numel())
+                > FUSED_ENV_MAX_APPLY_SEGMENTS
+            ):
+                cache[key] = None
+            else:
+                cache[key] = self._build_fused_env_metadata_for_device(key)
+        return cache[key]
+
+    def _supports_fused_env_fixed1(self, device: torch.device | str) -> bool:
+        """Whether single-CTA-per-env fused LBS fixed-1 kernels can run."""
+        torch_device = torch.device(device)
+        if torch_device.type != "cuda":
+            return False
+        apply_seg_count = int(self.apply_segment_muscle_idx_i32.numel())
+        return bool(
+            self.geometry_backend == "waypoint"
+            and self._uses_native_body_wrench_projection
+            and self.lbs_native_waypoint_attachment_arity == 1
+            and not self._waypoint_wrapping.count
+            and not self.muscle_force_velocity_enabled
+            and self.body_count <= FUSED_ENV_MAX_BODIES
+            and 0 < apply_seg_count <= FUSED_ENV_MAX_APPLY_SEGMENTS
+            and self.lbs_native_body_tile_count > 0
+            and self._lbs_fused_env_cached_force_kernel is not None
+            and self._lbs_fused_env_activation_grad_kernel is not None
+            and int(self.apply_muscle_segment_offsets.numel()) == self.muscle_count + 1
+            and self._wrench_projection_topology(str(torch_device)) is not None
+            and self._fused_env_metadata(str(torch_device)) is not None
+        )
+
+    def _supports_fused_env_full_force_fixed1(self, device: torch.device | str) -> bool:
+        if not self._supports_fused_env_fixed1(device):
+            return False
+        meta = self._fused_env_metadata(str(torch.device(device)))
+        return bool(
+            meta is not None
+            and meta.has_rigid_const_lengths
+            and self.muscle_count <= FUSED_ENV_MAX_MUSCLES
+            and not self.muscle_force_velocity_enabled
+            and self.all_segment_start_is_segment_plus_muscle
+            and self._lbs_fused_env_full_force_kernels is not None
+        )
+
+    def _empty_placeholder(self, device: torch.device) -> torch.Tensor:
+        key = str(device)
+        placeholder = self._empty_placeholders.get(key)
+        if placeholder is None:
+            placeholder = torch.empty(0, device=device, dtype=torch.float32)
+            self._empty_placeholders[key] = placeholder
+        return placeholder
+
+    def _unpack_fused_env_context(
+        self,
+        raw_context: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch_size = int(raw_context.shape[0])
+        xpos_end = self._xpos_width
+        xquat_end = xpos_end + self._xquat_width
+        xipos_end = xquat_end + self._xipos_width
+        subtree_end = xipos_end + self._subtree_com_width
+        cdof_end = subtree_end + self._cdof_width
+        xpos = raw_context[:, :xpos_end].reshape(batch_size, self.body_count, 3)
+        xquat = raw_context[:, xpos_end:xquat_end].reshape(
+            batch_size, self.body_count, 4
+        )
+        xipos = raw_context[:, xquat_end:xipos_end].reshape(
+            batch_size, self.body_count, 3
+        )
+        subtree_com = raw_context[:, xipos_end:subtree_end].reshape(
+            batch_size, self.body_count, 3
+        )
+        cdof = raw_context[:, subtree_end:cdof_end].reshape(
+            batch_size, self.full_torque_dim, 6
+        )
+        return xpos, xquat, xipos, subtree_com, cdof
+
+    def _launch_lbs_cached_force_fused_env_into(
+        self,
+        *,
+        body_pos: torch.Tensor,
+        body_quat: torch.Tensor,
+        subtree_com: torch.Tensor,
+        cdof: torch.Tensor,
+        activation: torch.Tensor,
+        unit_force_magnitude: torch.Tensor,
+        passive_force_magnitude: torch.Tensor,
+        mean: torch.Tensor,
+        include_passive_force: bool,
+        force_is_precomputed: bool = False,
+    ) -> None:
+        batch_size = int(activation.shape[0])
+        device = str(activation.device)
+        topology = self._wrench_projection_topology(device)
+        meta = self._fused_env_metadata(device)
+        include_passive_flag = (
+            1
+            if not force_is_precomputed
+            and include_passive_force
+            and passive_force_magnitude.numel() > 0
+            else 0
+        )
+        if force_is_precomputed:
+            kernel = self._lbs_fused_env_direct_force_kernel
+        elif include_passive_flag:
+            kernel = self._lbs_fused_env_cached_force_passive_kernel
+        else:
+            kernel = self._lbs_fused_env_cached_force_kernel
+        assert topology is not None and meta is not None and kernel is not None
+        passive_buf = (
+            passive_force_magnitude if include_passive_flag else unit_force_magnitude
+        )
+        wp.launch_tiled(
+            kernel,
+            dim=batch_size,
+            block_dim=FUSED_ENV_BLOCK_DIM,
+            inputs=[
+                wp.from_torch(body_pos, dtype=wp.vec3),
+                wp.from_torch(body_quat, dtype=wp.quat),
+                wp.from_torch(subtree_com, dtype=wp.vec3),
+                wp.from_torch(cdof, dtype=wp.float32),
+                wp.from_torch(unit_force_magnitude, dtype=wp.float32),
+                wp.from_torch(passive_buf, dtype=wp.float32),
+                wp.from_torch(
+                    activation.detach(), dtype=wp.float32, requires_grad=False
+                ),
+                meta.apply_seg_meta,
+                meta.apply_seg_lw0,
+                meta.apply_seg_lw1,
+                meta.event_seg_muscle,
+                meta.event_local_signed_w,
+                meta.event_chunks,
+                wp.from_torch(self.body_rootid_i32, dtype=wp.int32),
+                topology.dof_bodyid,
+                meta.body_level,
+                meta.body_child_offsets,
+                meta.body_child_ids,
+                int(meta.tree_levels),
+                int(self.body_count),
+                int(self.apply_segment_muscle_idx_i32.shape[0]),
+                int(meta.chunk_count),
+                int(self.full_torque_dim - self.torque_dim),
+                int(self.torque_dim),
+            ],
+            outputs=[wp.from_torch(mean, dtype=wp.float32)],
+            device=device,
+        )
+
+    def _launch_lbs_full_force_fused_env_into(
+        self,
+        *,
+        activation: torch.Tensor,
+        body_pos: torch.Tensor,
+        body_quat: torch.Tensor,
+        subtree_com: torch.Tensor,
+        cdof: torch.Tensor,
+        output: torch.Tensor,
+        include_passive_force: bool,
+        output_dof_offset: int,
+        clamp_activation: bool = False,
+        zero_root_dofs: bool = False,
+        add_action: torch.Tensor | None = None,
+        add_action_scale: torch.Tensor | None = None,
+    ) -> None:
+        if (add_action is None) != (add_action_scale is None):
+            raise ValueError(
+                "add_action and add_action_scale must be supplied together"
+            )
+        action_buffer = output if add_action is None else add_action
+        scale_buffer = (
+            self.muscle_rest_length if add_action_scale is None else add_action_scale
+        )
+        batch_size = int(activation.shape[0])
+        device = str(activation.device)
+        topology = self._wrench_projection_topology(device)
+        meta = self._fused_env_metadata(device)
+        kernels = self._lbs_fused_env_full_force_kernels
+        assert topology is not None and meta is not None and kernels is not None
+        zero_prefix = 1 if zero_root_dofs and int(output_dof_offset) > 0 else 0
+        wp.launch_tiled(
+            kernels[1 if include_passive_force else 0],
+            dim=batch_size,
+            block_dim=FUSED_ENV_BLOCK_DIM,
+            inputs=[
+                wp.from_torch(body_pos, dtype=wp.vec3),
+                wp.from_torch(body_quat, dtype=wp.quat),
+                wp.from_torch(subtree_com, dtype=wp.vec3),
+                wp.from_torch(cdof, dtype=wp.float32),
+                wp.from_torch(
+                    activation.detach(), dtype=wp.float32, requires_grad=False
+                ),
+                wp.from_torch(self.apply_muscle_segment_offsets, dtype=wp.int32),
+                meta.muscle_order,
+                meta.apply_seg_meta,
+                meta.apply_seg_lw0,
+                meta.apply_seg_lw1,
+                meta.rigid_const_length,
+                wp.from_torch(self.muscle_force_length_coeff, dtype=wp.vec4),
+                meta.event_seg_muscle,
+                meta.event_local_signed_w,
+                meta.event_chunks,
+                wp.from_torch(self.body_rootid_i32, dtype=wp.int32),
+                topology.dof_bodyid,
+                meta.body_level,
+                meta.body_child_offsets,
+                meta.body_child_ids,
+                int(meta.tree_levels),
+                int(self.body_count),
+                int(self.muscle_count),
+                int(meta.chunk_count),
+                int(self.full_torque_dim - self.torque_dim),
+                int(self.torque_dim),
+                int(output_dof_offset),
+                zero_prefix,
+                1 if clamp_activation else 0,
+                float(self.muscle_length_norm_min),
+                float(self.muscle_length_norm_max),
+                int(add_action is not None),
+                wp.from_torch(action_buffer, dtype=wp.float32),
+                wp.from_torch(scale_buffer, dtype=wp.float32),
+            ],
+            outputs=[wp.from_torch(output, dtype=wp.float32)],
+            device=device,
+        )
+
+    def _launch_lbs_activation_grad_fused_env_into(
+        self,
+        *,
+        body_pos: torch.Tensor,
+        body_quat: torch.Tensor,
+        subtree_com: torch.Tensor,
+        cdof: torch.Tensor,
+        grad_output: torch.Tensor,
+        unit_force_magnitude: torch.Tensor,
+        grad_activation: torch.Tensor,
+    ) -> None:
+        batch_size = int(grad_output.shape[0])
+        device = str(grad_output.device)
+        topology = self._wrench_projection_topology(device)
+        meta = self._fused_env_metadata(device)
+        kernel = self._lbs_fused_env_activation_grad_kernel
+        assert topology is not None and meta is not None and kernel is not None
+        wp.launch_tiled(
+            kernel,
+            dim=batch_size,
+            block_dim=FUSED_ENV_BLOCK_DIM,
+            inputs=[
+                wp.from_torch(body_pos, dtype=wp.vec3),
+                wp.from_torch(body_quat, dtype=wp.quat),
+                wp.from_torch(subtree_com, dtype=wp.vec3),
+                wp.from_torch(cdof, dtype=wp.float32),
+                wp.from_torch(grad_output, dtype=wp.float32),
+                wp.from_torch(unit_force_magnitude, dtype=wp.float32),
+                wp.from_torch(self.apply_muscle_segment_offsets, dtype=wp.int32),
+                meta.muscle_order,
+                meta.apply_seg_meta,
+                meta.apply_seg_lw0,
+                meta.apply_seg_lw1,
+                wp.from_torch(self.body_rootid_i32, dtype=wp.int32),
+                topology.body_parentid,
+                meta.body_level,
+                meta.body_dof_offsets,
+                meta.body_dof_torque_idx,
+                int(meta.tree_levels),
+                int(self.body_count),
+                int(self.muscle_count),
+                int(self.root_dof_count),
+                int(self.torque_dim),
+            ],
+            outputs=[wp.from_torch(grad_activation, dtype=wp.float32)],
+            device=device,
+        )
+
     def _launch_project_body_wrench_to_torque(
         self,
         *,
@@ -3854,6 +4378,71 @@ class MuscleDynamicsLayer(nn.Module):
             device=device,
         )
 
+    def _launch_compute_lbs_body_adjoint(
+        self,
+        *,
+        grad_output: torch.Tensor,
+        cdof: torch.Tensor,
+        body_linear_adjoint: torch.Tensor,
+        body_angular_adjoint: torch.Tensor,
+        batch_size: int,
+        device: str,
+    ) -> None:
+        launch_compute_lbs_body_adjoint(
+            self._wrench_projection_topology(device),
+            grad_output=grad_output,
+            cdof=cdof,
+            dof_subtree_mask=self.dof_subtree_mask,
+            body_linear_adjoint=body_linear_adjoint,
+            body_angular_adjoint=body_angular_adjoint,
+            body_count=self.body_count,
+            torque_dim=self.torque_dim,
+            root_dof_count=int(self.root_dof_count),
+            batch_size=batch_size,
+            device=device,
+        )
+
+    def _launch_project_body_wrench_partials_to_torque(
+        self,
+        *,
+        partial_wrench: torch.Tensor,
+        body_slot_offsets: torch.Tensor,
+        body_force: torch.Tensor,
+        body_torque: torch.Tensor,
+        xipos: torch.Tensor,
+        subtree_com: torch.Tensor,
+        cdof: torch.Tensor,
+        mean: torch.Tensor,
+        batch_size: int,
+        device: str,
+        output_dof_offset: int = 0,
+        zero_root_dofs: bool = False,
+        add_action: torch.Tensor | None = None,
+        add_action_scale: torch.Tensor | None = None,
+    ) -> None:
+        launch_project_body_wrench_partials_to_torque(
+            self._wrench_projection_topology(device),
+            partial_wrench=partial_wrench,
+            body_slot_offsets=body_slot_offsets,
+            body_force=body_force,
+            body_torque=body_torque,
+            xipos=xipos,
+            subtree_com=subtree_com,
+            cdof=cdof,
+            body_rootid=self.body_rootid_i32,
+            dof_subtree_mask=self.dof_subtree_mask,
+            mean=mean,
+            body_count=self.body_count,
+            torque_dim=self.torque_dim,
+            root_dof_count=int(self.full_torque_dim - self.torque_dim),
+            output_dof_offset=int(output_dof_offset),
+            batch_size=batch_size,
+            device=device,
+            zero_root_dofs=zero_root_dofs,
+            add_action=add_action,
+            add_action_scale=add_action_scale,
+        )
+
     def supports_native_body_wrench_full_force_forward(self) -> bool:
         """Return whether this layer owns a runnable native-tile forward kernel."""
         return bool(
@@ -3882,13 +4471,10 @@ class MuscleDynamicsLayer(nn.Module):
             minimal_native_lbs=True,
         )
         self._reserve_native_wrap_workspace(workspace, int(batch_size), device)
-        if "lbs_native_sorted_activation" not in workspace:
-            workspace["lbs_native_sorted_activation"] = torch.empty(
-                int(batch_size),
-                self.muscle_count,
-                device=device,
-                dtype=torch.float32,
-            )
+        if self._uses_attachment_projection:
+            self._wrench_projection_topology(str(device))
+            if self._lbs_fused_env_cached_force_kernel is not None:
+                self._fused_env_metadata(str(device))
         return True
 
     def _launch_native_body_wrench_full_force_into(
@@ -3904,17 +4490,16 @@ class MuscleDynamicsLayer(nn.Module):
         output: torch.Tensor,
         include_passive_force: bool,
         output_dof_offset: int,
+        clamp_activation: bool = False,
+        zero_root_dofs: bool = False,
+        add_action: torch.Tensor | None = None,
+        add_action_scale: torch.Tensor | None = None,
     ) -> None:
         kernels = self._lbs_native_body_wrench_full_force_kernels
         if kernels is None:
             raise RuntimeError("native-tile full-force kernel was not initialized")
         batch_size = int(activation.shape[0])
         device = str(activation.device)
-        sorted_activation = self._prepare_native_tile_sorted_muscle_input(
-            workspace,
-            activation,
-            key="lbs_native_sorted_activation",
-        )
         self._prepare_native_wrap_geometry(workspace, body_pos, body_quat)
         partial = workspace["lbs_native_body_wrench_tile_partial"]
         wp.launch_tiled(
@@ -3939,7 +4524,7 @@ class MuscleDynamicsLayer(nn.Module):
                     dtype=wp.vec4,
                 ),
                 wp.from_torch(
-                    sorted_activation,
+                    activation.detach(),
                     dtype=wp.float32,
                     requires_grad=False,
                 ),
@@ -3971,6 +4556,8 @@ class MuscleDynamicsLayer(nn.Module):
                     self.lbs_native_waypoint_attachment_local_weight1,
                     dtype=wp.vec4,
                 ),
+                wp.from_torch(self.lbs_native_muscle_order_i32, dtype=wp.int32),
+                1 if clamp_activation else 0,
             ],
             outputs=[wp.from_torch(partial, dtype=wp.float32)],
             device=device,
@@ -3985,6 +4572,9 @@ class MuscleDynamicsLayer(nn.Module):
             batch_size=batch_size,
             device=device,
             output_dof_offset=output_dof_offset,
+            zero_root_dofs=zero_root_dofs,
+            add_action=add_action,
+            add_action_scale=add_action_scale,
         )
 
     def _project_native_tile_partials_into(
@@ -3998,28 +4588,14 @@ class MuscleDynamicsLayer(nn.Module):
         batch_size: int,
         device: str,
         output_dof_offset: int,
+        zero_root_dofs: bool = False,
+        add_action: torch.Tensor | None = None,
+        add_action_scale: torch.Tensor | None = None,
     ) -> None:
         """Reduce the native tiles' per-slot wrenches and project them to DOFs."""
-        wp.launch(
-            _reduce_lbs_body_wrench_event_partials_kernel,
-            dim=(batch_size, self.body_count),
-            inputs=[
-                wp.from_torch(
-                    workspace["lbs_native_body_wrench_tile_partial"],
-                    dtype=wp.float32,
-                ),
-                wp.from_torch(
-                    self.lbs_native_body_tile_body_slot_offsets,
-                    dtype=wp.int32,
-                ),
-            ],
-            outputs=[
-                wp.from_torch(workspace["lbs_body_force"], dtype=wp.float32),
-                wp.from_torch(workspace["lbs_body_torque"], dtype=wp.float32),
-            ],
-            device=device,
-        )
-        self._launch_project_body_wrench_to_torque(
+        self._launch_project_body_wrench_partials_to_torque(
+            partial_wrench=workspace["lbs_native_body_wrench_tile_partial"],
+            body_slot_offsets=self.lbs_native_body_tile_body_slot_offsets,
             body_force=workspace["lbs_body_force"],
             body_torque=workspace["lbs_body_torque"],
             xipos=xipos,
@@ -4029,6 +4605,9 @@ class MuscleDynamicsLayer(nn.Module):
             batch_size=batch_size,
             device=device,
             output_dof_offset=int(output_dof_offset),
+            zero_root_dofs=zero_root_dofs,
+            add_action=add_action,
+            add_action_scale=add_action_scale,
         )
 
     def launch_native_body_wrench_full_force_into(
@@ -4043,12 +4622,32 @@ class MuscleDynamicsLayer(nn.Module):
         output: torch.Tensor,
         include_passive_force: bool,
         output_dof_offset: int = 0,
+        clamp_activation: bool = False,
+        zero_root_dofs: bool = False,
+        add_action: torch.Tensor | None = None,
+        add_action_scale: torch.Tensor | None = None,
     ) -> None:
         """Launch the shared allocation-free native-tile force projection path."""
         if not self.supports_native_body_wrench_full_force_forward():
             raise RuntimeError("native-tile full-force forward is unavailable")
         if activation.dtype != torch.float32 or activation.device.type != "cuda":
             raise ValueError("native-tile activation must be CUDA float32")
+        if self._supports_fused_env_full_force_fixed1(activation.device):
+            self._launch_lbs_full_force_fused_env_into(
+                activation=activation,
+                body_pos=body_pos,
+                body_quat=body_quat,
+                subtree_com=subtree_com,
+                cdof=cdof,
+                output=output,
+                include_passive_force=include_passive_force,
+                output_dof_offset=int(output_dof_offset),
+                clamp_activation=clamp_activation,
+                zero_root_dofs=zero_root_dofs,
+                add_action=add_action,
+                add_action_scale=add_action_scale,
+            )
+            return
         batch_size = int(activation.shape[0])
         workspace = self._get_warp_geometry_workspace(
             batch_size=batch_size,
@@ -4075,6 +4674,10 @@ class MuscleDynamicsLayer(nn.Module):
             output=output,
             include_passive_force=include_passive_force,
             output_dof_offset=int(output_dof_offset),
+            clamp_activation=clamp_activation,
+            zero_root_dofs=zero_root_dofs,
+            add_action=add_action,
+            add_action_scale=add_action_scale,
         )
 
     def supports_native_body_wrench_full_force_velocity_forward(self) -> bool:
@@ -4142,6 +4745,7 @@ class MuscleDynamicsLayer(nn.Module):
         output: torch.Tensor,
         include_passive_force: bool,
         output_dof_offset: int = 0,
+        zero_root_dofs: bool = False,
     ) -> None:
         """Explicit force-velocity muscle force projected by the native tiles.
 
@@ -4187,7 +4791,9 @@ class MuscleDynamicsLayer(nn.Module):
                 wp.from_torch(xipos, dtype=wp.vec3),
                 wp.from_torch(self.lbs_native_muscle_segment_offsets, dtype=wp.int32),
                 wp.from_torch(self.lbs_native_muscle_force_length_coeff, dtype=wp.vec4),
-                wp.from_torch(activation, dtype=wp.float32, requires_grad=False),
+                wp.from_torch(
+                    activation.detach(), dtype=wp.float32, requires_grad=False
+                ),
                 self.muscle_length_norm_min,
                 self.muscle_length_norm_max,
                 wp.from_torch(self.lbs_native_body_tile_info, dtype=wp.vec4i),
@@ -4234,6 +4840,7 @@ class MuscleDynamicsLayer(nn.Module):
             batch_size=batch_size,
             device=device,
             output_dof_offset=output_dof_offset,
+            zero_root_dofs=zero_root_dofs,
         )
 
     def _get_warp_torque_jacobian_workspace(
@@ -4607,21 +5214,36 @@ class MuscleDynamicsLayer(nn.Module):
         if self.lbs_forward_reduction == "partial" and self.lbs_bounds_chunk_count > 0:
             partial_lower = bounds_workspace["partial_lower"]
             partial_upper = bounds_workspace["partial_upper"]
-            wp.launch_tiled(
-                _compute_lbs_torque_bounds_tile_partials_kernel,
-                dim=(batch_size, self.lbs_bounds_chunk_count),
-                inputs=[
-                    wp.from_torch(
-                        geometry_workspace["transformed_waypoints"], dtype=wp.vec3
-                    ),
-                    wp.from_torch(geometry_workspace["xpos"], dtype=wp.vec3),
-                    wp.from_torch(geometry_workspace["xquat"], dtype=wp.quat),
-                    wp.from_torch(
-                        geometry_workspace["unit_force_magnitude"], dtype=wp.float32
-                    ),
-                    wp.from_torch(subtree_com, dtype=wp.vec3),
-                    wp.from_torch(cdof, dtype=wp.float32),
-                    wp.from_torch(self.body_rootid_i32, dtype=wp.int32),
+            device = str(raw_context.device)
+            normalized_quat = geometry_workspace["xquat_normalized"]
+            if not self.lbs_waypoint_attachment_fixed2:
+                wp.launch(
+                    _normalize_body_quats_kernel,
+                    dim=(batch_size, self.body_count),
+                    inputs=[wp.from_torch(geometry_workspace["xquat"], dtype=wp.quat)],
+                    outputs=[wp.from_torch(normalized_quat, dtype=wp.quat)],
+                    device=device,
+                )
+            bounds_kernel = self._lbs_torque_bounds_tile_kernel
+            assert bounds_kernel is not None
+            bounds_inputs: list[Any] = [
+                wp.from_torch(
+                    geometry_workspace["transformed_waypoints"], dtype=wp.vec3
+                ),
+                wp.from_torch(geometry_workspace["xpos"], dtype=wp.vec3),
+                wp.from_torch(normalized_quat, dtype=wp.quat),
+                wp.from_torch(
+                    geometry_workspace["unit_force_magnitude"], dtype=wp.float32
+                ),
+                wp.from_torch(subtree_com, dtype=wp.vec3),
+                wp.from_torch(cdof, dtype=wp.float32),
+            ]
+            if self.lbs_single_root_body_idx < 0:
+                bounds_inputs.append(
+                    wp.from_torch(self.body_rootid_i32, dtype=wp.int32)
+                )
+            bounds_inputs.extend(
+                [
                     wp.from_torch(self.lbs_bounds_chunk_torque_idx, dtype=wp.int32),
                     wp.from_torch(self.lbs_bounds_chunk_group_start, dtype=wp.int32),
                     wp.from_torch(self.lbs_bounds_chunk_group_end, dtype=wp.int32),
@@ -4639,12 +5261,17 @@ class MuscleDynamicsLayer(nn.Module):
                     ),
                     int(self.lbs_waypoint_count),
                     int(self.root_dof_count),
-                ],
+                ]
+            )
+            wp.launch_tiled(
+                bounds_kernel,
+                dim=(batch_size, self.lbs_bounds_chunk_count),
+                inputs=bounds_inputs,
                 outputs=[
                     wp.from_torch(partial_lower, dtype=wp.float32),
                     wp.from_torch(partial_upper, dtype=wp.float32),
                 ],
-                device=str(raw_context.device),
+                device=device,
                 block_dim=self.lbs_forward_tile_block_dim,
             )
             wp.launch(
@@ -4710,6 +5337,58 @@ class MuscleDynamicsLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         raw_context = raw_context.float()
         batch_size = raw_context.shape[0]
+        if (
+            not self.uses_lbs_waypoint_attachments
+            and self._lbs_fused_env_torque_bounds_kernel is not None
+            and self._supports_fused_env_full_force_fixed1(raw_context.device)
+        ):
+            device = str(raw_context.device)
+            meta = self._fused_env_metadata(device)
+            assert meta is not None
+            xpos, xquat, _xipos, subtree_com, cdof = self._unpack_fused_env_context(
+                raw_context
+            )
+            bounds_workspace = self._get_warp_torque_bounds_workspace(
+                batch_size=batch_size,
+                device=raw_context.device,
+            )
+            lower = bounds_workspace["lower"]
+            upper = bounds_workspace["upper"]
+            wp.launch_tiled(
+                self._lbs_fused_env_torque_bounds_kernel,
+                dim=batch_size,
+                block_dim=64,
+                inputs=[
+                    wp.from_torch(xpos, dtype=wp.vec3),
+                    wp.from_torch(xquat, dtype=wp.quat),
+                    wp.from_torch(subtree_com, dtype=wp.vec3),
+                    wp.from_torch(cdof, dtype=wp.float32),
+                    wp.from_torch(self.apply_muscle_segment_offsets, dtype=wp.int32),
+                    meta.apply_seg_meta,
+                    meta.apply_seg_lw0,
+                    meta.apply_seg_lw1,
+                    meta.rigid_const_length,
+                    wp.from_torch(self.muscle_force_length_coeff, dtype=wp.vec4),
+                    wp.from_torch(self.body_rootid_i32, dtype=wp.int32),
+                    wp.from_torch(self._lbs_fused_bounds_entry_offsets, dtype=wp.int32),
+                    wp.from_torch(self._lbs_fused_bounds_entry_packed, dtype=wp.int32),
+                    int(self.body_count),
+                    int(self.muscle_count),
+                    int(self.torque_dim),
+                    int(self.root_dof_count),
+                    float(self.muscle_length_norm_min),
+                    float(self.muscle_length_norm_max),
+                ],
+                outputs=[
+                    wp.from_torch(lower, dtype=wp.float32),
+                    wp.from_torch(upper, dtype=wp.float32),
+                ],
+                device=device,
+                stream=warp_stream_from_torch(
+                    torch.cuda.current_stream(raw_context.device)
+                ),
+            )
+            return lower, upper
         geometry_workspace, subtree_com, cdof = self._prepare_warp_waypoint_geometry(
             raw_context,
             include_passive_force_magnitude=False,
@@ -4981,6 +5660,34 @@ class MuscleDynamicsLayer(nn.Module):
         use_native_fv_cached_force = (
             use_native_body_wrench_forward and self.muscle_force_velocity_enabled
         )
+        if use_native_full_force and self._supports_fused_env_full_force_fixed1(
+            raw_context.device
+        ):
+            xpos, xquat, _, subtree_com, cdof = self._unpack_fused_env_context(
+                raw_context
+            )
+            mean = (
+                mean_out
+                if mean_out is not None
+                else torch.empty(
+                    batch_size,
+                    self.torque_dim,
+                    device=activation.device,
+                    dtype=torch.float32,
+                )
+            )
+            self._launch_lbs_full_force_fused_env_into(
+                activation=activation,
+                body_pos=xpos,
+                body_quat=xquat,
+                subtree_com=subtree_com,
+                cdof=cdof,
+                output=mean,
+                include_passive_force=include_passive_force,
+                output_dof_offset=0,
+            )
+            placeholder = self._empty_placeholder(raw_context.device)
+            return mean, placeholder, placeholder
         workspace, subtree_com, cdof = self._prepare_warp_waypoint_geometry(
             raw_context,
             include_passive_force_magnitude=include_passive_force,
@@ -5462,26 +6169,9 @@ class MuscleDynamicsLayer(nn.Module):
                         device=device,
                         block_dim=self.lbs_forward_tile_block_dim,
                     )
-                    wp.launch(
-                        _reduce_lbs_body_wrench_event_partials_kernel,
-                        dim=(batch_size, self.body_count),
-                        inputs=[
-                            wp.from_torch(partial, dtype=wp.float32),
-                            wp.from_torch(
-                                self.lbs_body_event_chunk_offsets, dtype=wp.int32
-                            ),
-                        ],
-                        outputs=[
-                            wp.from_torch(
-                                workspace["lbs_body_force"], dtype=wp.float32
-                            ),
-                            wp.from_torch(
-                                workspace["lbs_body_torque"], dtype=wp.float32
-                            ),
-                        ],
-                        device=device,
-                    )
-                    self._launch_project_body_wrench_to_torque(
+                    self._launch_project_body_wrench_partials_to_torque(
+                        partial_wrench=partial,
+                        body_slot_offsets=self.lbs_body_event_chunk_offsets,
                         body_force=workspace["lbs_body_force"],
                         body_torque=workspace["lbs_body_torque"],
                         xipos=workspace["xipos"],
@@ -5723,7 +6413,9 @@ class MuscleDynamicsLayer(nn.Module):
         )
         kernel_inputs.extend(
             [
-                wp.from_torch(activation, dtype=wp.float32, requires_grad=False),
+                wp.from_torch(
+                    activation.detach(), dtype=wp.float32, requires_grad=False
+                ),
                 wp.from_torch(subtree_com, dtype=wp.vec3),
                 wp.from_torch(cdof, dtype=wp.float32),
                 wp.from_torch(self.torque_active_entry_offsets, dtype=wp.int32),
@@ -5750,30 +6442,6 @@ class MuscleDynamicsLayer(nn.Module):
             workspace["transformed_waypoints"],
             workspace["unit_force_magnitude"],
         )
-
-    def _prepare_native_tile_sorted_muscle_input(
-        self,
-        workspace: dict[str, torch.Tensor],
-        source: torch.Tensor,
-        *,
-        key: str,
-    ) -> torch.Tensor:
-        out = workspace.get(key)
-        if out is None or out.shape != source.shape:
-            out = torch.empty_like(source, dtype=torch.float32)
-            workspace[key] = out
-        # Native-tile launches pass this persistent scratch to Warp with
-        # requires_grad=False; the layer's custom backward computes activation
-        # gradients separately. Keep the ordering copy on that boundary so a
-        # A source carrying grad_fn remains a legal input.
-        with torch.no_grad():
-            torch.index_select(
-                source,
-                1,
-                self.lbs_native_muscle_order,
-                out=out,
-            )
-        return out
 
     def _prepare_warp_native_tile_backward_geometry(
         self,
@@ -5901,6 +6569,49 @@ class MuscleDynamicsLayer(nn.Module):
                     )
                 return unit_force_magnitude, passive_force_magnitude
         if use_fixed_arity_native_precompute:
+            if (
+                self._lbs_fused_env_precompute_cache_kernels is not None
+                and self._supports_fused_env_full_force_fixed1(raw_context.device)
+            ):
+                device = str(raw_context.device)
+                meta = self._fused_env_metadata(device)
+                assert meta is not None
+                xpos = raw_context[:, : self._xpos_width].reshape(
+                    batch_size, self.body_count, 3
+                )
+                xquat = raw_context[
+                    :, self._xpos_width : self._xpos_width + self._xquat_width
+                ].reshape(batch_size, self.body_count, 4)
+                wp.launch_tiled(
+                    self._lbs_fused_env_precompute_cache_kernels[
+                        1 if include_passive_force else 0
+                    ],
+                    dim=batch_size,
+                    block_dim=FUSED_ENV_BLOCK_DIM,
+                    inputs=[
+                        wp.from_torch(xpos, dtype=wp.vec3),
+                        wp.from_torch(xquat, dtype=wp.quat),
+                        wp.from_torch(
+                            self.apply_muscle_segment_offsets, dtype=wp.int32
+                        ),
+                        meta.muscle_order,
+                        meta.apply_seg_meta,
+                        meta.apply_seg_lw0,
+                        meta.apply_seg_lw1,
+                        meta.rigid_const_length,
+                        wp.from_torch(self.muscle_force_length_coeff, dtype=wp.vec4),
+                        int(self.body_count),
+                        int(self.muscle_count),
+                        float(self.muscle_length_norm_min),
+                        float(self.muscle_length_norm_max),
+                    ],
+                    outputs=[
+                        wp.from_torch(unit_force_magnitude, dtype=wp.float32),
+                        wp.from_torch(passive_force_magnitude, dtype=wp.float32),
+                    ],
+                    device=device,
+                )
+                return unit_force_magnitude, passive_force_magnitude
             workspace, xpos = self._prepare_warp_lbs_force_cache_geometry(raw_context)
             precompute_kernel = (
                 _precompute_lbs_fixed1_force_magnitude_cache_kernel
@@ -6005,34 +6716,23 @@ class MuscleDynamicsLayer(nn.Module):
         include_passive_force: bool,
         force_is_precomputed: bool = False,
     ) -> None:
+        if self._supports_fused_env_fixed1(activation.device):
+            self._launch_lbs_cached_force_fused_env_into(
+                body_pos=workspace["xpos"],
+                body_quat=workspace["xquat"],
+                subtree_com=subtree_com,
+                cdof=cdof,
+                activation=activation,
+                unit_force_magnitude=unit_force_magnitude,
+                passive_force_magnitude=passive_force_magnitude,
+                mean=mean,
+                include_passive_force=include_passive_force,
+                force_is_precomputed=force_is_precomputed,
+            )
+            return
         batch_size = int(activation.shape[0])
         device = str(activation.device)
         partial = workspace["lbs_native_body_wrench_tile_partial"]
-        unit_force_magnitude = self._prepare_native_tile_sorted_muscle_input(
-            workspace,
-            unit_force_magnitude,
-            key=(
-                "lbs_native_sorted_force"
-                if force_is_precomputed
-                else "lbs_native_sorted_unit_force"
-            ),
-        )
-        if not force_is_precomputed:
-            activation = self._prepare_native_tile_sorted_muscle_input(
-                workspace,
-                activation,
-                key="lbs_native_sorted_activation",
-            )
-        if (
-            not force_is_precomputed
-            and include_passive_force
-            and passive_force_magnitude.numel() > 0
-        ):
-            passive_force_magnitude = self._prepare_native_tile_sorted_muscle_input(
-                workspace,
-                passive_force_magnitude,
-                key="lbs_native_sorted_passive_force",
-            )
         kernel = (
             self._lbs_native_body_wrench_direct_force_kernel
             if force_is_precomputed
@@ -6059,7 +6759,9 @@ class MuscleDynamicsLayer(nn.Module):
                     ),
                     dtype=wp.float32,
                 ),
-                wp.from_torch(activation, dtype=wp.float32, requires_grad=False),
+                wp.from_torch(
+                    activation.detach(), dtype=wp.float32, requires_grad=False
+                ),
                 wp.from_torch(self.lbs_native_body_tile_info, dtype=wp.vec4i),
                 wp.from_torch(self.lbs_native_body_tile_extra_info, dtype=wp.vec4i),
                 wp.from_torch(self.lbs_native_body_tile_body_ids, dtype=wp.int32),
@@ -6087,29 +6789,16 @@ class MuscleDynamicsLayer(nn.Module):
                     self.lbs_native_waypoint_attachment_local_weight1,
                     dtype=wp.vec4,
                 ),
+                wp.from_torch(self.lbs_native_muscle_order_i32, dtype=wp.int32),
                 1 if include_passive_force and not force_is_precomputed else 0,
             ],
             outputs=[wp.from_torch(partial, dtype=wp.float32)],
             device=device,
             block_dim=self.lbs_forward_tile_block_dim,
         )
-        wp.launch(
-            _reduce_lbs_body_wrench_event_partials_kernel,
-            dim=(batch_size, self.body_count),
-            inputs=[
-                wp.from_torch(partial, dtype=wp.float32),
-                wp.from_torch(
-                    self.lbs_native_body_tile_body_slot_offsets,
-                    dtype=wp.int32,
-                ),
-            ],
-            outputs=[
-                wp.from_torch(workspace["lbs_body_force"], dtype=wp.float32),
-                wp.from_torch(workspace["lbs_body_torque"], dtype=wp.float32),
-            ],
-            device=device,
-        )
-        self._launch_project_body_wrench_to_torque(
+        self._launch_project_body_wrench_partials_to_torque(
+            partial_wrench=partial,
+            body_slot_offsets=self.lbs_native_body_tile_body_slot_offsets,
             body_force=workspace["lbs_body_force"],
             body_torque=workspace["lbs_body_torque"],
             xipos=workspace["xipos"],
@@ -6137,6 +6826,34 @@ class MuscleDynamicsLayer(nn.Module):
             self._uses_native_body_wrench_projection
             and self.lbs_native_body_tile_count > 0
         )
+        if use_native_body_wrench and self._supports_fused_env_fixed1(
+            raw_context.device
+        ):
+            xpos, xquat, _, subtree_com, cdof = self._unpack_fused_env_context(
+                raw_context
+            )
+            mean = (
+                mean_out
+                if mean_out is not None
+                else torch.empty(
+                    batch_size,
+                    self.torque_dim,
+                    device=activation.device,
+                    dtype=torch.float32,
+                )
+            )
+            self._launch_lbs_cached_force_fused_env_into(
+                body_pos=xpos,
+                body_quat=xquat,
+                subtree_com=subtree_com,
+                cdof=cdof,
+                activation=activation,
+                unit_force_magnitude=unit_force_magnitude,
+                passive_force_magnitude=passive_force_magnitude,
+                mean=mean,
+                include_passive_force=include_passive_force,
+            )
+            return mean
         workspace, subtree_com, cdof = self._prepare_warp_waypoint_geometry(
             raw_context,
             include_passive_force_magnitude=False,
@@ -6231,23 +6948,9 @@ class MuscleDynamicsLayer(nn.Module):
                     device=device,
                     block_dim=self.lbs_forward_tile_block_dim,
                 )
-                wp.launch(
-                    _reduce_lbs_body_wrench_event_partials_kernel,
-                    dim=(batch_size, self.body_count),
-                    inputs=[
-                        wp.from_torch(partial, dtype=wp.float32),
-                        wp.from_torch(
-                            self.lbs_body_event_chunk_offsets,
-                            dtype=wp.int32,
-                        ),
-                    ],
-                    outputs=[
-                        wp.from_torch(workspace["lbs_body_force"], dtype=wp.float32),
-                        wp.from_torch(workspace["lbs_body_torque"], dtype=wp.float32),
-                    ],
-                    device=device,
-                )
-                self._launch_project_body_wrench_to_torque(
+                self._launch_project_body_wrench_partials_to_torque(
+                    partial_wrench=partial,
+                    body_slot_offsets=self.lbs_body_event_chunk_offsets,
                     body_force=workspace["lbs_body_force"],
                     body_torque=workspace["lbs_body_torque"],
                     xipos=workspace["xipos"],
@@ -6474,7 +7177,9 @@ class MuscleDynamicsLayer(nn.Module):
         )
         kernel_inputs.extend(
             [
-                wp.from_torch(activation, dtype=wp.float32, requires_grad=False),
+                wp.from_torch(
+                    activation.detach(), dtype=wp.float32, requires_grad=False
+                ),
                 wp.from_torch(subtree_com, dtype=wp.vec3),
                 wp.from_torch(cdof, dtype=wp.float32),
                 wp.from_torch(self.torque_active_entry_offsets, dtype=wp.int32),
@@ -6529,6 +7234,36 @@ class MuscleDynamicsLayer(nn.Module):
         missing_transformed_waypoints = (
             transformed_waypoints is None or transformed_waypoints.numel() == 0
         )
+        if use_native_lbs_backward and self._supports_fused_env_fixed1(
+            raw_context.device
+        ):
+            if missing_unit_force:
+                unit_force_magnitude, _ = self.precompute_lbs_force_magnitude_cache(
+                    raw_context, include_passive_force=False
+                )
+            xpos, xquat, _, subtree_com, cdof = self._unpack_fused_env_context(
+                raw_context
+            )
+            grad_activation = torch.empty(
+                batch_size,
+                self.muscle_count,
+                device=raw_context.device,
+                dtype=torch.float32,
+            )
+            if self.muscle_active_segment_idx.numel() == 0:
+                grad_activation.zero_()
+                return grad_activation
+            assert unit_force_magnitude is not None
+            self._launch_lbs_activation_grad_fused_env_into(
+                body_pos=xpos,
+                body_quat=xquat,
+                subtree_com=subtree_com,
+                cdof=cdof,
+                grad_output=grad_output,
+                unit_force_magnitude=unit_force_magnitude,
+                grad_activation=grad_activation,
+            )
+            return grad_activation
         if use_native_lbs_backward:
             if missing_unit_force and self.muscle_force_velocity_enabled:
                 # The native rebuild omits the force-velocity factor, so build
@@ -6570,8 +7305,8 @@ class MuscleDynamicsLayer(nn.Module):
             device=raw_context.device,
             dtype=torch.float32,
         )
-        grad_activation.zero_()
         if self.muscle_active_segment_idx.numel() == 0:
+            grad_activation.zero_()
             return grad_activation
         device = str(raw_context.device)
         if self._uses_attachment_projection and not self._waypoint_wrapping.count:
@@ -6586,21 +7321,12 @@ class MuscleDynamicsLayer(nn.Module):
             xquat = raw_context[
                 :, self._xpos_width : self._xpos_width + self._xquat_width
             ].reshape(batch_size, self.body_count, 4)
-            wp.launch(
-                _compute_lbs_body_adjoint_kernel,
-                dim=(batch_size, self.body_count),
-                inputs=[
-                    wp.from_torch(grad_output, dtype=wp.float32, requires_grad=False),
-                    wp.from_torch(cdof, dtype=wp.float32),
-                    wp.from_torch(self.dof_subtree_mask, dtype=wp.float32),
-                    int(self.body_count),
-                    int(self.torque_dim),
-                    int(self.root_dof_count),
-                ],
-                outputs=[
-                    wp.from_torch(workspace["body_linear_adjoint"], dtype=wp.float32),
-                    wp.from_torch(workspace["body_angular_adjoint"], dtype=wp.float32),
-                ],
+            self._launch_compute_lbs_body_adjoint(
+                grad_output=grad_output,
+                cdof=cdof,
+                body_linear_adjoint=workspace["body_linear_adjoint"],
+                body_angular_adjoint=workspace["body_angular_adjoint"],
+                batch_size=batch_size,
                 device=device,
             )
             if use_native_lbs_backward:
@@ -6630,7 +7356,7 @@ class MuscleDynamicsLayer(nn.Module):
                             workspace["body_angular_adjoint"], dtype=wp.float32
                         ),
                         wp.from_torch(
-                            self.apply_segment_muscle_idx_i32, dtype=wp.int32
+                            self.apply_muscle_segment_offsets, dtype=wp.int32
                         ),
                         wp.from_torch(self.apply_segment_start_idx_i32, dtype=wp.int32),
                         wp.from_torch(
@@ -6652,7 +7378,7 @@ class MuscleDynamicsLayer(nn.Module):
                     )
                 wp.launch(
                     direct_backward_kernel,
-                    dim=(batch_size, int(self.apply_segment_muscle_idx_i32.numel())),
+                    dim=(batch_size, self.muscle_count),
                     inputs=direct_backward_inputs,
                     outputs=[wp.from_torch(grad_activation, dtype=wp.float32)],
                     device=device,
@@ -6662,6 +7388,7 @@ class MuscleDynamicsLayer(nn.Module):
                 and self.lbs_single_root_body_idx >= 0
                 and self.lbs_waypoint_attachment_fixed2
             ):
+                grad_activation.zero_()
                 wp.launch(
                     make_accumulate_lbs_activation_grad_fixed2_start_from_body_adjoint_kernel(
                         int(self.lbs_single_root_body_idx),
@@ -6701,6 +7428,7 @@ class MuscleDynamicsLayer(nn.Module):
                     device=device,
                 )
             else:
+                grad_activation.zero_()
                 wp.launch(
                     _accumulate_lbs_activation_grad_from_body_adjoint_kernel,
                     dim=(batch_size, int(self.apply_segment_muscle_idx_i32.numel())),
@@ -6741,26 +7469,18 @@ class MuscleDynamicsLayer(nn.Module):
                     device=device,
                 )
             return grad_activation
+        grad_activation.zero_()
         if self.sparse_body_wrench_forward:
             workspace = self._get_warp_geometry_workspace(
                 batch_size=batch_size,
                 device=raw_context.device,
             )
-            wp.launch(
-                _compute_lbs_body_adjoint_kernel,
-                dim=(batch_size, self.body_count),
-                inputs=[
-                    wp.from_torch(grad_output, dtype=wp.float32, requires_grad=False),
-                    wp.from_torch(cdof, dtype=wp.float32),
-                    wp.from_torch(self.dof_subtree_mask, dtype=wp.float32),
-                    int(self.body_count),
-                    int(self.torque_dim),
-                    int(self.root_dof_count),
-                ],
-                outputs=[
-                    wp.from_torch(workspace["body_linear_adjoint"], dtype=wp.float32),
-                    wp.from_torch(workspace["body_angular_adjoint"], dtype=wp.float32),
-                ],
+            self._launch_compute_lbs_body_adjoint(
+                grad_output=grad_output,
+                cdof=cdof,
+                body_linear_adjoint=workspace["body_linear_adjoint"],
+                body_angular_adjoint=workspace["body_angular_adjoint"],
+                batch_size=batch_size,
                 device=device,
             )
             if self.sparse_body_wrench_direct_backward:
@@ -7016,5 +7736,15 @@ class MuscleDynamicsLayer(nn.Module):
             upper = upper.index_select(1, self.active_torque_indices)
         return lower, upper
 
+
+register_policy_mean_methods(
+    MuscleDynamicsLayer,
+    "musubi_muscle_torque",
+    (
+        "torque_from_activation",
+        "_torque_from_activation_impl",
+        "compute_activation_torque_bounds",
+    ),
+)
 
 __all__ = ["MuscleDynamicsLayer"]

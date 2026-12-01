@@ -15,7 +15,6 @@ class SNUCommandEnvCfg(SNUImitationEnvCfg):
     low_level_checkpoint: str | None = None
     low_level_action_space: int | None = None
     low_level_residual_scale: float = 1.0
-    low_level_append_prior_to_obs: bool = True
     command_residual_l2_weight: float = 0.0
     command_residual_rate_weight: float = 0.0
     command_fall_penalty: float = 0.0

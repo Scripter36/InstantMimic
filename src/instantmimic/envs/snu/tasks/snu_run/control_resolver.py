@@ -16,8 +16,12 @@ from instantmimic.envs.controls.fast_muscle.settings import FastMuscleControlSet
 from instantmimic.envs.snu.tasks.snu_imitation.ctrl_control import SNUCtrlControlCfg
 from instantmimic.rendering.character import resolve_character_render_mode
 
+from .observation_config import FAMILY
 
-def make_default_control_cfg(cfg: Any) -> SNUCtrlControlCfg | FastMuscleControlCfg:
+
+def make_default_control_cfg(
+    cfg: Any, *, observations
+) -> SNUCtrlControlCfg | FastMuscleControlCfg:
     action = ActionSettings.from_env_cfg(cfg)
     action_mode = action.type
     if action_mode == "ctrl":
@@ -28,12 +32,14 @@ def make_default_control_cfg(cfg: Any) -> SNUCtrlControlCfg | FastMuscleControlC
             action_mode="pd",
             clamp_actions=False,
         )
-    if action_mode == "torque":
+    if action_mode in {"torque", "musubi"}:
         muscle = MuscleSettings.from_env_cfg(cfg)
         settings = FastMuscleControlSettings.from_validated(
             action=action,
             muscle=muscle,
-            observations=FastMuscleObservationSettings.from_env_cfg(cfg),
+            observations=FastMuscleObservationSettings.from_observations(
+                observations, family=FAMILY, fixed_previous_action=True
+            ),
             visualization=ActivationVisualizationSettings.from_env_cfg(cfg),
             character_render_mode=resolve_character_render_mode(cfg),
         )
@@ -43,5 +49,5 @@ def make_default_control_cfg(cfg: Any) -> SNUCtrlControlCfg | FastMuscleControlC
         )
     raise ValueError(
         f"Unsupported SNU Run env.action.type={action_mode!r}; expected one of "
-        "'ctrl' or 'torque'."
+        "'ctrl', 'torque', or 'musubi'."
     )

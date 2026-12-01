@@ -1,0 +1,20 @@
+# @package _global_
+# Ostrich multi-clip latent-prior policy.
+env:
+  observations:
+    phase: false
+agent:
+  latent_prior:
+    enabled: true
+    latent_dim: 16
+    kl_weight: 0.001
+    posterior_sample_alpha: 1.0
+    posterior_hidden_dims:
+      - 256
+      - 256
+      - 256
+    prior_hidden_dims:
+      - 256
+      - 256
+      - 256
+    eval_mode: posterior

@@ -11,6 +11,7 @@ MJW_PRIVATE_BOUNDARY = (UTILS_ROOT / "mjw_kernels" / "private.py").relative_to(R
 
 _TOP_LEVEL_MODULES = {
     "ball_joint_limits",
+    "cuda_device_tuning",
     "experiment_logging",
     "hydra_cli",
     "network_precision",

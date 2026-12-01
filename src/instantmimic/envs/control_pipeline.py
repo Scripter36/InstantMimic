@@ -2,10 +2,22 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import mujoco
 import torch
+
+if TYPE_CHECKING:
+    from instantmimic.muscle.runtime_specs import MuscleActorRuntimeSpec
+
+
+@dataclass(frozen=True, slots=True)
+class ControlPayload:
+    """The held muscle activation and normalized torque residual for one step."""
+
+    kind: str
+    activation: torch.Tensor
+    delta_action: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +45,8 @@ class PolicyTransformSemantics:
 class ControlRuntimeSpec:
     action_mode: str
     policy_action_dim: int
+    muscle_dynamics_spec: MuscleActorRuntimeSpec | None = None
+    substep_replay_payload_kind: str | None = None
     policy_action_scale_snapshot: ActionScaleSnapshot | None = None
     squash_actions: bool = False
     clamp_mean: bool = False

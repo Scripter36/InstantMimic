@@ -88,6 +88,7 @@ module-name = "instantmimic"
 module-root = "src"
 source-include = [
     ".github/**",
+    "CITATION.cff",
     "CONTRIBUTING.md",
     "config/**",
     "data/**",
@@ -105,6 +106,11 @@ source-exclude = [
     "data/unitree_g1/beyondmimic/**",
     "data/amass/**",
     "data/humanoid/motions/amass/**",
+    # Locally prepared LAFAN1 retargets (CC BY-NC-ND 4.0, not redistributed).
+    "data/snu_humanoid/motions/lafan/**",
+    "data/snu_humanoid/motions/lafan_gmr_parent_span_contact_shoulder_moderate_full77/**",
+    "data/snu_humanoid/motions/single/lafan_*.bvh",
+    "data/snu_humanoid/motions/single/dance.bvh",
     "packages/amass/.venv/**",
     "packages/amass/src/**/__pycache__/**",
 ]

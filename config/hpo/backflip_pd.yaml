@@ -76,4 +76,5 @@ planner:
     Make config/humanoid/imitation/variants/backflip_pd_baseline.yaml reach
     success_rate >= 0.90 faster in active train time. Keep
     trainer.max_iterations and the benchmark protocol fixed; compare the
-    discovered config against the baseline.
+    discovered config against the baseline. Use an empty mapping to enable
+    env.observations.root_target and false to omit it.

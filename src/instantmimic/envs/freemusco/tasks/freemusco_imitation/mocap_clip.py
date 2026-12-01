@@ -713,13 +713,15 @@ def smooth_mocap_clip(
     model: mujoco.MjModel,
     root_body_name: str,
     control_dt: float,
-    smooth_cycle_blend_frames: int,
+    smooth_cycle_blend_frames: int | None,
     device: torch.device,
     reference_body_start: int = 1,
     reference_body_count_offset: int = 0,
     root_qpos_position_indices: tuple[int, int, int] = (0, 1, 2),
     root_qpos_rotation_indices: tuple[int, int, int] = (3, 4, 5),
     vertical_axis: int = 2,
+    loop_boundary_vel_from_first_frame: bool = True,
+    loop_boundary_vel_extrapolate: bool = False,
 ) -> _MocapClipT:
     root_body_id = int(
         mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, root_body_name)
@@ -727,17 +729,19 @@ def smooth_mocap_clip(
     if root_body_id < 0:
         raise ValueError(f"Missing mocap root body {root_body_name!r}.")
     root_body_pos = np.asarray(model.body_pos[root_body_id], dtype=np.float64)
-    qpos = _smooth_cycle_qpos(
-        clip.qpos,
-        model=model,
-        blend_frames=int(smooth_cycle_blend_frames),
-        root_body_pos=root_body_pos,
-        root_qpos_position_indices=root_qpos_position_indices,
-        root_qpos_rotation_indices=root_qpos_rotation_indices,
-        vertical_axis=vertical_axis,
-    )
-    if int(qpos.shape[0]) > 2:
-        qpos = qpos[:-1].contiguous()
+    qpos = clip.qpos
+    if smooth_cycle_blend_frames is not None:
+        qpos = _smooth_cycle_qpos(
+            clip.qpos,
+            model=model,
+            blend_frames=int(smooth_cycle_blend_frames),
+            root_body_pos=root_body_pos,
+            root_qpos_position_indices=root_qpos_position_indices,
+            root_qpos_rotation_indices=root_qpos_rotation_indices,
+            vertical_axis=vertical_axis,
+        )
+        if int(qpos.shape[0]) > 2:
+            qpos = qpos[:-1].contiguous()
     qvel = _recompute_qvel_from_qpos(
         qpos,
         model=model,
@@ -746,8 +750,8 @@ def smooth_mocap_clip(
         root_qpos_position_indices=root_qpos_position_indices,
         root_qpos_rotation_indices=root_qpos_rotation_indices,
         vertical_axis=vertical_axis,
-        loop_boundary_vel_from_first_frame=True,
-        loop_boundary_vel_extrapolate=False,
+        loop_boundary_vel_from_first_frame=loop_boundary_vel_from_first_frame,
+        loop_boundary_vel_extrapolate=loop_boundary_vel_extrapolate,
     )
     xipos, ximat, xquat = recompute_mocap_body_state_arrays(
         model=model,
@@ -773,13 +777,15 @@ def smooth_mocap_library(
     model: mujoco.MjModel,
     root_body_name: str,
     control_dt: float,
-    smooth_cycle_blend_frames: int,
+    smooth_cycle_blend_frames: int | None,
     device: torch.device,
     reference_body_start: int = 1,
     reference_body_count_offset: int = 0,
     root_qpos_position_indices: tuple[int, int, int] = (0, 1, 2),
     root_qpos_rotation_indices: tuple[int, int, int] = (3, 4, 5),
     vertical_axis: int = 2,
+    loop_boundary_vel_from_first_frame: bool = True,
+    loop_boundary_vel_extrapolate: bool = False,
 ) -> _MocapLibraryT:
     return library.map_clips(
         lambda clip: smooth_mocap_clip(
@@ -787,13 +793,15 @@ def smooth_mocap_library(
             model=model,
             root_body_name=root_body_name,
             control_dt=float(control_dt),
-            smooth_cycle_blend_frames=int(smooth_cycle_blend_frames),
+            smooth_cycle_blend_frames=smooth_cycle_blend_frames,
             device=device,
             reference_body_start=reference_body_start,
             reference_body_count_offset=reference_body_count_offset,
             root_qpos_position_indices=root_qpos_position_indices,
             root_qpos_rotation_indices=root_qpos_rotation_indices,
             vertical_axis=vertical_axis,
+            loop_boundary_vel_from_first_frame=loop_boundary_vel_from_first_frame,
+            loop_boundary_vel_extrapolate=loop_boundary_vel_extrapolate,
         ),
         device=device,
     )

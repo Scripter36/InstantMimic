@@ -7,6 +7,7 @@ import pytest
 import torch
 import warp as wp
 from mujoco_warp._src import derivative
+from path_helpers import repo_root
 
 from instantmimic.envs.direct_rl_env import (
     _launch_stream_aligned_cuda_graph,
@@ -32,6 +33,13 @@ from instantmimic.utils.mjw_step_optimized import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _mujoco_log_outside_checkout(tmp_path, monkeypatch):
+    # MuJoCo appends compiler warnings (e.g. for the non-rigid flex models
+    # below) to MUJOCO_LOG.TXT in the working directory.
+    monkeypatch.chdir(tmp_path)
+
+
 @wp.kernel(enable_backward=False)
 def _clear_capture_condition(condition: wp.array(dtype=wp.int32)):
     condition[0] = 0
@@ -44,7 +52,9 @@ def _make_data_pair(
     integrator: int | None = None,
     solver_type: int | None = None,
 ):
-    mj_model = mujoco.MjModel.from_xml_path("data/humanoid/mjcf/humanoid_pd.xml")
+    mj_model = mujoco.MjModel.from_xml_path(
+        str(repo_root() / "data/humanoid/mjcf/humanoid_pd.xml")
+    )
     if enable_sleep:
         mj_model.opt.enableflags |= int(mujoco.mjtEnableBit.mjENBL_SLEEP)
     if integrator is not None:

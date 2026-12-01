@@ -31,6 +31,8 @@ markdown_extensions:
   - pymdownx.highlight:
       pygments_lang_class: true
   - pymdownx.superfences
+  - pymdownx.snippets:
+      check_paths: true
 extra_css:
   - stylesheets/extra.css
 extra_javascript:

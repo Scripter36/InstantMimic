@@ -1,0 +1,20 @@
+# @package _global_
+# Canonical FreeMusco configuration.
+defaults:
+  - musubi
+  - /freemusco/imitation/ostrich/multi/presets/vae
+  - _self_
+
+experiment:
+  directory: freemusco/imitation/ostrich/multi/floor_loop/musubi_vae
+  write_interval: 3
+  episode_metrics_interval: 3
+  writer_max_queue: 256
+  writer_flush_secs: 120
+trainer:
+  max_iterations: 400
+  benchmark:
+    interval: 50
+    steps: 400
+    termination:
+      type: inherit

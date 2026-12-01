@@ -3,13 +3,15 @@
 The `env` section belongs to the environment selected by `task`. This page
 describes the motion-imitation environment (`SNU-Imitation-v0`) used by the
 humanoid, SNU and AMASS imitation tasks. Tasks that select another
-environment define their own `env` keys, listed in their resolved config. Actions and muscles are covered in
-[Actions and muscles](actions-and-muscles.md).
+environment define their own `env` keys in their resolved config.
+
+See [Actions and muscles](actions-and-muscles.md) for controller settings.
 
 The humanoid walk, for example, resolves to (abridged):
 
 ```yaml
 env:
+  schema_version: 2
   sim:
     mjcf_path: data/humanoid/mjcf/humanoid_pd.xml
     hz: 120
@@ -21,10 +23,10 @@ env:
   motion:
     source: data/humanoid/motions/mimickit/humanoid_walk_sanitized.pkl
   observations:
-    include_root_target: false
-    joint_pose: 6d
-    future_mode: phc_v6
-    future_frames: 1
+    root_target: false
+    joint_state: {pose: 6d, velocity: qvel}
+    future_reference: {frames: 1, step: 1}
+    previous_action: {source: action}
   reset:
     random_start: true
     motion_noise_std: 0.02
@@ -71,27 +73,57 @@ supported. With several clips, each episode starts from one of them.
 | --- | --- |
 | `motion.scale`, `motion.offset` | Scale and translate the motion before use |
 | `motion.bvh_map` | Maps BVH joint names to model body names |
-| `motion.loop` | How a clip continues past its end. With `smooth: true`, the end is blended into the start over `blend_frames` frames, using `mode: tail_warp` (the default) or `c1_bridge` |
+| `motion.loop.kind` | `auto` follows the clip format and its loop metadata. `wrap` computes a root transform across the seam. `clamp` uses an open endpoint |
+| `motion.loop.smooth` | For wrap clips, blend the end into the start over `blend_frames` frames. Set `mode` to `tail_warp` or `c1_bridge` |
+| `motion.loop.velocity_from_first_frame` | For wrap clips, derive the final velocity across the seam. For BVH and MimicKit wrap clips, `smooth: true` also implies it; for HDF5 clips, smoothing leaves this setting unchanged |
+| `motion.velocity_source` | `derive` differentiates poses. `prefer_recorded` uses recorded HDF5 velocities when compatible with pose processing |
+| `reward.reference_velocity.seam_policy` | `all_frames` includes the seam in velocity tracking. `exclude_last` masks the final frame |
 | `spawn_offset` | Offset added to the character's starting position |
 
 ## Observations
 
-| Key | Meaning |
-| --- | --- |
-| `observations.joint_pose` | Joint rotation encoding: `qpos`, `6d` or `multi_hinge_local_quat` |
-| `observations.joint_velocity` | Joint velocity encoding: `qvel` (the default), `hinge_local_angvel` or `multi_hinge_local_angvel` |
-| `observations.include_root_target` | Add the reference root position and rotation (default `true`) |
-| `observations.future_mode` | How upcoming reference frames are encoded: `phc_v6` (the default) or `none` (see below) |
-| `observations.future_frames` | How many upcoming reference frames the policy sees |
-| `observations.future_frame_step` | Spacing between those frames, in motion frames. The first is always the next frame |
-| `observations.previous_action` | `action` adds the previous action to the observation, and `null` leaves it out |
+An observation group uses a mapping to include the block and `false` to omit
+it. Use `{}` to include a group with its default settings.
 
-`phc_v6` follows the observation of [PHC](https://arxiv.org/abs/2305.06456)
-(Luo et al. 2023, *Perpetual Humanoid Control*). For the root and every reward
-body, it gives the difference from the upcoming reference frame in position,
-rotation, linear and angular velocity, plus the reference position and
-rotation, all in the character's heading frame. `none` leaves the upcoming
-frames out.
+| SNU imitation key | Meaning |
+| --- | --- |
+| `observations.root_target` | Reference root position and rotation, included by default |
+| `observations.joint_state` | `pose` selects `qpos`, `6d` or `multi_hinge_local_quat`. `velocity` selects `qvel`, `hinge_local_angvel` or `multi_hinge_local_angvel`. Both support `match_reward` |
+| `observations.body_source` | `all` uses the full body set. `reward` uses the bodies selected for tracking |
+| `observations.future_reference` | `frames` sets the number of future samples and `step` sets the spacing in motion frames. The first sample is the next frame. The group is optional |
+| `observations.previous_action` | `{source: action}` includes the previous action. This group is included by default |
+| `observations.applied_torque` | For fast muscle control, include applied torques on character joints |
+| `observations.muscle_geometry` | For MASS, include the policy's muscle geometry input, enabled by default |
+
+`future_reference` uses the [PHC](https://arxiv.org/abs/2305.06456) encoding
+for the root and reward bodies. It includes differences in position, rotation
+and velocities, together with the reference position and rotation in the
+character's heading frame.
+
+SNU command configs, including AMASS, put the tracking writer under
+`observations.low_level`. With checkpoint autoload enabled, the producer's
+schema-v2 run bundle supplies that writer. The command config owns
+`observations.prior_mean`, which controls whether the outer policy sees the
+frozen prior mean.
+
+FreeMusco Command (ostrich) accepts `env.observations.prior_mean` only with
+`env.command_policy_mode=frozen_latent`; the direct and end-to-end modes reject
+it. When enabled, the frozen decoder's prior mean is appended after the command
+columns, so the policy observation is the deployable state, then the command,
+then the prior mean.
+
+FreeMusco Run groups forward speed targets and errors under
+`observations.target_forward_velocity` and `observations.velocity_error`.
+`observations.qpos_skip` selects `first` or `forward_joint`. Its fast writer
+also supports `observations.heading_body_state` and
+`observations.muscle_state`. FreeMusco imitation and command use
+`observations.muscle_state` and support `observations.phase` on profiles
+with configurable phase. Set `motion_velocity_source` and
+`reward.velocity_seam_policy` to control reference velocity and tracking at
+the seam.
+
+Ant and SNU Run set the angular velocity scale with
+`observations.angular_velocity_scale`.
 
 ## Resets
 
@@ -101,6 +133,7 @@ frames out.
 | `reset.motion_noise_std` | Noise added to the reference pose at reset |
 | `reset.deterministic` | Use the same start every time |
 | `reset.motion_index`, `reset.start_frame` | Start from a specific clip and frame |
+| `reset.start_range` | Frames a random start may use: `auto` (default) any frame if every clip loops, else frames with a full episode of motion left; `loop` any frame; `episode` frames with a full episode left. Ignored with `termination.motion_end` or `reset.start_horizon_s` |
 
 `adaptive_sampling` starts more episodes from the parts of the motion where the
 policy does poorly. With `enabled: true` and the default
@@ -142,6 +175,7 @@ penalizes changes in the command from one control step to the next. It works
 with `torque` actions, where the command is the joint torque divided by
 `torque_gain`, and with `mass` pose output, where it is the PD target. `source`
 selects `torque`, `pd_target` or `auto` (the one that fits the action type).
+Other action types, including `musubi`, are rejected at startup.
 
 ## Termination
 

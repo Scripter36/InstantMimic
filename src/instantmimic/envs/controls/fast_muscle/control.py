@@ -9,6 +9,7 @@ import torch
 
 from instantmimic.envs.control_pipeline import (
     ActionScaleSnapshot,
+    ControlPayload,
     ControlRuntimeSpec,
     NoControlPipeline,
 )
@@ -67,6 +68,14 @@ def make_fast_muscle_runtime_spec(
     return ControlRuntimeSpec(
         action_mode=controller.action_mode,
         policy_action_dim=int(controller.policy_action_dim),
+        muscle_dynamics_spec=(
+            controller.get_musubi_actor_runtime_spec()
+            if controller.action_mode == "musubi"
+            else None
+        ),
+        substep_replay_payload_kind="torque"
+        if controller.action_mode == "musubi"
+        else None,
         policy_action_scale_snapshot=policy_action_scale_snapshot,
         squash_actions=policy_transform.squash_actions,
         clamp_mean=policy_transform.clamp_mean,
@@ -337,9 +346,28 @@ class FastMuscleControl(NoControlPipeline):
         )
 
     def pre_physics_step(self, actions: torch.Tensor) -> None:
-        self._require_controller().pre_physics_step(actions)
+        controller = self._require_controller()
+        ref_frame_idx = getattr(self.env, "ref_frame_idx", None)
+        if isinstance(controller, FastMuscleController) and isinstance(
+            ref_frame_idx, torch.Tensor
+        ):
+            controller.pre_physics_step(actions, ref_frame_idx=ref_frame_idx)
+            return
+        controller.pre_physics_step(actions)
         if self.env is not None and hasattr(self.env, "ref_frame_idx"):
             self.env.ref_frame_idx += 1
+
+    def maybe_update_adaptive_torque_scale(self, **kwargs) -> dict[str, float] | None:
+        return self._require_controller().maybe_update_adaptive_torque_scale(**kwargs)
+
+    def adaptive_torque_scale_enabled(self) -> bool:
+        return bool(self._require_controller().adaptive_torque_scale_enabled())
+
+    def has_adaptive_torque_scale_update_graph(self) -> bool:
+        return bool(self._require_controller().has_adaptive_torque_scale_update_graph())
+
+    def set_payload(self, payload: ControlPayload) -> None:
+        self._require_controller().set_payload(payload)
 
     def apply_action(self) -> None:
         self._require_controller().apply_action()

@@ -3,6 +3,11 @@ defaults:
 - /freemusco/run/chimanoid/musubi
 - _self_
 env:
+  observations:
+    muscle_state: {}
+    heading_body_state: false
+    target_forward_velocity: false
+    velocity_error: false
   episode_length_s: 25.0
   reset_joint_range_scale: 1.0
   reward_mode: raw_forward_velocity
@@ -11,10 +16,6 @@ env:
   reward_direction_scale: 0.0
   reward_pose_regularization_scale: 0.0
   reward_pelvis_height_penalty_scale: 0.0
-  include_muscle_observation_blocks: true
-  include_heading_frame_body_state_obs: false
-  observation_include_target_forward_velocity: false
-  observation_include_velocity_error: false
 trainer:
   max_iterations: 500
 experiment:

@@ -37,6 +37,8 @@ from instantmimic.envs.tracking import metrics_warp as tracking_metrics_warp
 from instantmimic.rl.runtime import (
     agent_observation_output_views,
     copy_agent_observation_into,
+    prepare_musubi_playback_payload,
+    set_musubi_replay_payload,
 )
 from instantmimic.utils.network_precision import network_matmul_precision
 from instantmimic.utils.policy_mean_contract import (
@@ -45,6 +47,7 @@ from instantmimic.utils.policy_mean_contract import (
 )
 from instantmimic.utils.torch_warp_capture import (
     capture_warp_graph,
+    suspend_gc_for_cuda_graph_capture,
     warp_stream_from_torch,
 )
 
@@ -101,6 +104,28 @@ class _AffineParameterSource:
         bias.copy_(self._bias)
 
 
+_GAUSSIAN_POLICY_ROLES = ("actor_critic", "latent_prior")
+# MUSUBI evaluates its mean through the muscle layer and installs the torque
+# replay of that mean, both owned by the certified network and layer methods.
+_MUSUBI_POLICY_ROLES = (
+    "musubi_actor_critic",
+    "latent_prior_musubi",
+    "command_reuse_musubi",
+)
+
+
+def _owned_network_role(network: Any) -> str | None:
+    for role in (*_GAUSSIAN_POLICY_ROLES, *_MUSUBI_POLICY_ROLES):
+        if matches_policy_mean_methods(network, role):
+            if role in _MUSUBI_POLICY_ROLES and not matches_policy_mean_methods(
+                getattr(network, "muscle_dynamics_layer", None),
+                "musubi_muscle_torque",
+            ):
+                return None
+            return role
+    return None
+
+
 def _owned_policy_mean_matches(agent: Any, network: Any) -> bool:
     """Certify the ordinary policy and normalizer methods owned by this runtime."""
     from torch.nn.modules import module as module_hooks
@@ -110,10 +135,7 @@ def _owned_policy_mean_matches(agent: Any, network: Any) -> bool:
     if (
         network is not getattr(agent, "network", None)
         or not matches_policy_mean_methods(agent, "ppo")
-        or not (
-            matches_policy_mean_methods(network, "actor_critic")
-            or matches_policy_mean_methods(network, "latent_prior")
-        )
+        or _owned_network_role(network) is None
         or not any(
             matches_policy_mean_methods(getattr(agent, "obs_scaler", None), role)
             for role in ("standard_scaler", "rsl_scaler")
@@ -137,6 +159,7 @@ def _native_policy_snapshot_matches(agent: Any, network: Any) -> bool:
     """Certify the FP32 MLP arithmetic implemented by the native snapshot."""
     if (
         not _owned_policy_mean_matches(agent, network)
+        or _owned_network_role(network) not in _GAUSSIAN_POLICY_ROLES
         or not matches_policy_mean_methods(agent.obs_scaler, "standard_scaler")
         or bool(getattr(network, "policy_mlp_bf16", False))
     ):
@@ -1246,6 +1269,11 @@ class _CompletePolicySnapshot:
         self.scaled_obs = torch.empty(
             batch_size, obs_dim, device=device, dtype=torch.float32
         )
+        # The agent normalizes only its main observation; a geometry context
+        # suffix (MUSUBI) reaches the network unscaled.
+        agent_obs_dim = int(getattr(agent, "obs_dim", obs_dim))
+        self._obs_main_dim = int(getattr(agent, "obs_main_dim", agent_obs_dim))
+        self._has_obs_context = self._obs_main_dim != agent_obs_dim
 
     @torch.no_grad()
     def refresh(self, agent: Any) -> None:
@@ -1264,8 +1292,39 @@ class _CompletePolicySnapshot:
     def _policy_mean_into_unscoped(
         self, observations: torch.Tensor, actions: torch.Tensor
     ) -> None:
-        self.scaler(observations, train=False, out=self.scaled_obs)
+        self._scale_observations(observations)
         self.network.policy_mean_into(self.scaled_obs, actions)
+
+    @torch.no_grad()
+    def musubi_substep_replay_into(
+        self,
+        observations: torch.Tensor,
+        actions: torch.Tensor,
+        out_activation: torch.Tensor,
+        out_delta_action: torch.Tensor,
+    ) -> None:
+        """Write the frozen policy's replay of ``actions`` into persistent buffers.
+
+        This is the snapshot form of the agent's playback replay, so the eval
+        payload and the eval mean come from one policy version.
+        """
+        with network_matmul_precision():
+            self._scale_observations(observations)
+            self.network.musubi_substep_replay_from_scaled_obs(
+                self.scaled_obs, actions, out_activation, out_delta_action
+            )
+
+    def _scale_observations(self, observations: torch.Tensor) -> None:
+        if not self._has_obs_context:
+            self.scaler(observations, train=False, out=self.scaled_obs)
+            return
+        main_dim = self._obs_main_dim
+        self.scaled_obs[..., main_dim:].copy_(observations[..., main_dim:])
+        self.scaler(
+            observations[..., :main_dim],
+            train=False,
+            out=self.scaled_obs[..., :main_dim],
+        )
 
 
 class _BenchmarkPolicyRunner:
@@ -1805,6 +1864,7 @@ class _BenchmarkPolicyRunner:
             if _owned_policy_mean_matches(agent, agent.network)
             else None
         )
+        self._musubi_replay = self._build_musubi_replay_buffers()
         self._policy_mean_into_fn = self._build_policy_mean_into_fn()
         self._warmup()
         if self._use_cuda_graph:
@@ -1944,7 +2004,11 @@ class _BenchmarkPolicyRunner:
         self._graph = torch.cuda.CUDAGraph()
         capture_stream = self._torch_stream or torch.cuda.Stream(device=self._device)
         capture_stream.wait_stream(torch.cuda.current_stream(self._device))
-        with torch.cuda.stream(capture_stream), torch.cuda.graph(self._graph):
+        with (
+            suspend_gc_for_cuda_graph_capture(),
+            torch.cuda.stream(capture_stream),
+            torch.cuda.graph(self._graph),
+        ):
             self._policy_mean_into_fn(self._graph_obs, self._graph_actions)
         torch.cuda.current_stream(self._device).wait_stream(capture_stream)
         capture_stream.synchronize()
@@ -1974,6 +2038,56 @@ class _BenchmarkPolicyRunner:
             out_actions.copy_(self._graph_actions)
             return
         self._policy_mean_into_fn(obs_policy, out_actions)
+
+    def _build_musubi_replay_buffers(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        get_payload = getattr(self._agent, "get_musubi_substep_replay_payload", None)
+        payload = get_payload() if callable(get_payload) else None
+        if payload is None:
+            return None
+        activation, _ = payload
+        return (
+            torch.empty(
+                self._batch_size,
+                int(activation.shape[-1]),
+                device=self._device,
+                dtype=torch.float32,
+            ),
+            torch.empty(
+                self._batch_size,
+                self._act_dim,
+                device=self._device,
+                dtype=torch.float32,
+            ),
+        )
+
+    @torch.no_grad()
+    def install_musubi_replay_payload(
+        self,
+        env_raw: Any,
+        obs_policy: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> None:
+        """Install the MUSUBI replay of ``actions`` before the env step.
+
+        The frozen snapshot that produced the eval mean writes its replay into
+        buffers owned by this runner, so captured eval replays a fresh payload
+        on every step without allocating a returned payload.
+        """
+        if self._musubi_replay is None:
+            return
+        snapshot = self._complete_policy_snapshot
+        if snapshot is None:
+            # Uncertified policies never reach captured eval; eager eval keeps
+            # the agent's playback replay.
+            prepare_musubi_playback_payload(self._agent, env_raw, obs_policy, actions)
+            return
+        activation, delta_action = self._musubi_replay
+        snapshot.musubi_substep_replay_into(
+            obs_policy, actions, activation, delta_action
+        )
+        set_musubi_replay_payload(env_raw, activation, delta_action)
 
     def refresh_preallocated_policy_state(self) -> None:
         if self._preallocated_policy is not None:
@@ -2571,6 +2685,9 @@ class RolloutBenchmarkRunner:
             workspace.policy_actions,
             use_cuda_graph=False,
             require_preallocated=require_preallocated_policy,
+        )
+        self._policy_runner.install_musubi_replay_payload(
+            env_raw, workspace.obs_policy, workspace.policy_actions
         )
         step_with_io(
             workspace.step_io,
@@ -3178,6 +3295,9 @@ class RolloutBenchmarkRunner:
                     obs_policy,
                     policy_actions,
                 )
+                self._policy_runner.install_musubi_replay_payload(
+                    env_raw, obs_policy, policy_actions
+                )
                 if use_fast_step_with_io:
                     step_with_io(workspace.step_io)
                     torch.logical_or(
@@ -3404,6 +3524,9 @@ class RolloutBenchmarkRunner:
                     self._policy_runner.policy_mean_into(
                         obs_policy,
                         policy_actions,
+                    )
+                    self._policy_runner.install_musubi_replay_payload(
+                        env_raw, obs_policy, policy_actions
                     )
                     if use_fast_step_with_io:
                         step_with_io(workspace.step_io)

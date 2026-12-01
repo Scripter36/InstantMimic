@@ -196,10 +196,14 @@ def resolve_env_dof_roles(env) -> ModelDofRoles:
     return roles
 
 
-def init_body_indices(env):
-    env.root_body_idx = env._resolve_body_id(
-        _body_name_candidates(env, "root_body_names", ["Pelvis", "pelvis"])
+def resolve_root_body_id(env) -> int:
+    return resolve_body_id(
+        env, _body_name_candidates(env, "root_body_names", ["Pelvis", "pelvis"])
     )
+
+
+def init_body_indices(env):
+    env.root_body_idx = resolve_root_body_id(env)
     env.torso_body_idx = env._resolve_body_id(
         _body_name_candidates(env, "torso_body_names", ["Torso", "torso"])
     )
