@@ -1,6 +1,6 @@
 [project]
 name = "instantmimic"
-version = "0.2.0"
+version = "0.3.0"
 description = "GPU-native reinforcement learning for physics-based character skills"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -47,6 +47,7 @@ Homepage = "https://github.com/Scripter36/InstantMimic"
 Documentation = "https://instantmimic.readthedocs.io/"
 Repository = "https://github.com/Scripter36/InstantMimic"
 Issues = "https://github.com/Scripter36/InstantMimic/issues"
+Releases = "https://github.com/Scripter36/InstantMimic/releases"
 
 [project.scripts]
 train = "instantmimic.train.__main__:main"

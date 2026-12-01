@@ -9,6 +9,8 @@ abstract: >-
   policy inference and policy optimization in a single GPU-resident training
   loop.
 type: software
+version: 0.3.0
+date-released: 2026-12-02
 license: Apache-2.0
 repository-code: "https://github.com/Scripter36/InstantMimic"
 url: "https://instantmimic.readthedocs.io/"

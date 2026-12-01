@@ -919,7 +919,7 @@ wheels = [
 
 [[package]]
 name = "instantmimic"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "cuda-bindings", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
