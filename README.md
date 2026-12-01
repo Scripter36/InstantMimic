@@ -48,7 +48,7 @@ and timings behind the clips above.
 
 ## Getting started
 
-InstantMimic needs an NVIDIA GPU whose driver supports CUDA 12.8, and
+InstantMimic needs an NVIDIA GPU with driver 595.71.05 or newer, and
 [uv](https://docs.astral.sh/uv/getting-started/installation/), which also
 installs Python 3.12 if it is missing.
 

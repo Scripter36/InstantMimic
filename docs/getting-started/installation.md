@@ -1,6 +1,9 @@
 # Installation
 
-InstantMimic needs Python 3.12 and an NVIDIA GPU whose driver supports CUDA 12.8.
+InstantMimic needs Python 3.12 and an NVIDIA GPU with driver 595.71.05 or newer
+(R595 or newer on Windows). The lockfile selects PyTorch 2.15 with CUDA 13.2.
+The default CUDA training path uses Triton, whose official support starts at
+NVIDIA Ampere (compute capability 8.0).
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone
 the repository and install the locked dependencies:
 
